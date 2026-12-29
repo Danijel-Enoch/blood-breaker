@@ -137,6 +137,16 @@ priv fn vault_body(s: Spec, r: Report) -> str {
     move out
 }
 
+/// What each checklist archetype would need before a generated test could mean anything. Naming
+/// it beats a generic apology: it tells you what to build, and it is the honest reason there is no
+/// verdict here.
+priv fn venue_of(s: Spec) -> str {
+    if s.archetype == "lending" {
+        return "a price oracle the test can move and an interest clock it can advance"
+    }
+    "a live order book and a mark oracle"
+}
+
 /// The archetypes whose attack needs a venue the generator cannot stand up on its own get the
 /// sequence written out as a checklist instead of a silently wrong test.
 priv fn sequence_only(s: Spec, r: Report) -> str {
@@ -150,10 +160,10 @@ priv fn sequence_only(s: Spec, r: Report) -> str {
             out.push("         ${st.facts[k].label} = ${st.facts[k].value}\n")
         }
     }
-    out.push("\n  No test is generated for this archetype: reproducing it needs a live order book and a\n")
-    out.push("  mark oracle, and a generated harness standing those up would be asserting against its\n")
-    out.push("  own mock rather than against your code. Drive the sequence above through your own\n")
-    out.push("  integration fixture instead.\n*/\n")
+    out.push("\n  No test is generated for this archetype: reproducing it needs ${venue_of(s)}, and a\n")
+    out.push("  generated harness standing that up would be asserting against its own mock rather than\n")
+    out.push("  against your code. Drive the sequence above through your own integration fixture\n")
+    out.push("  instead.\n*/\n")
     move out
 }
 

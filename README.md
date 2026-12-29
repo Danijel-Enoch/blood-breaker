@@ -112,7 +112,7 @@ Flags: `--json`, `--quiet`, `--fail-on <severity>` (default `medium`), `-o <file
 
 Exit codes: **0** nothing at or above `--fail-on`, **1** something found, **2** usage or tool error.
 
-## The three archetypes
+## The archetypes
 
 A spec binds one built-in protocol model to one real contract. The archetype carries the
 semantics and the invariants; you say which real function plays each role.
@@ -122,6 +122,7 @@ semantics and the invariants; you say which real function plays each role.
 | `vault` | ERC-4626 share ledger — deposit, redeem, donate | `no_honest_loss`, `no_attacker_profit` |
 | `amm` | constant-product pool — swap | `k_monotonic`, `reserves_nonzero` |
 | `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position` |
+| `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation` |
 
 Each carries switchable weaknesses. Leave them on to ask *is this reachable at all*; switch one
 off to ask *does my mitigation actually close it*. `breaker archetypes` prints the full list.
@@ -230,17 +231,19 @@ result is evidence rather than a guarantee.
 
 ## What it does not do
 
-- **No automatic lifting.** A contract is bound to one of three hand-written archetypes by a spec
+- **No automatic lifting.** A contract is bound to one of the hand-written archetypes by a spec
   you (or an agent) fill in. Deriving a sound state machine from arbitrary Solidity is a research
   problem, not a flag.
 - **The generated harness only deploys.** It does not register, prime, or configure the target.
   Anything needing more than a constructor reaches `inconclusive`, and you finish the `setUp`
   yourself via `imports`, `setup_extra` and `deploy` in the spec, or with `breaker poc -o`.
 - **No Halmos or Anchor integration**, despite both being useful here.
-- **No PoC for the `margin` archetype.** Reproducing it needs a live order book and a mark
-  oracle; a generated harness standing those up would be asserting against its own mock, so it
-  emits the sequence as a checklist instead. In practice that means a `margin` finding can never
-  get past `unverified` — treat it as a lead to chase by hand, never as a result.
+- **No PoC for `margin` or `lending`.** Reproducing them needs a venue the generator cannot stand
+  up — a live order book and a mark oracle for `margin`, a movable price oracle and an advanceable
+  interest clock for `lending`. A generated harness standing those up would be asserting against
+  its own mock, so each emits the sequence as a checklist naming what it would need. In practice a
+  finding from either can never get past `unverified`: treat it as a lead to chase by hand, never
+  as a result. Only `vault` has a PoC generator today, so only `vault` reaches `confirmed`.
 - **The Solana half is lexical**, not dataflow. See above.
 - **Nothing reads deployed bytecode.** Source and build artefacts only.
 
@@ -253,7 +256,8 @@ slither.blood    Slither's JSON, normalised
 solana.blood     Anchor IDL and Rust source detectors
 spec.blood       the model spec: archetype bound to a real contract
 engine.blood     bounded exploration and deterministic replay
-amm/vault/clob   the three protocol archetypes and their invariants
+amm/vault/clob   the protocol archetypes and their invariants
+lending.blood    money market: accrual clock, solvency check, liquidation gate
 poc.blood        attack -> Foundry test, and the forge verdict
 finding.blood    the one schema every adapter lands in
 report.blood     text and JSON rendering
@@ -266,7 +270,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-33 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+39 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.

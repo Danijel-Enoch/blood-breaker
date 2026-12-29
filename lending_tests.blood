@@ -1,0 +1,29 @@
+namespace breaker
+
+priv fn lend_proof(stale: bool, split: bool, checks: u8) -> verify.Proof<LendAct> {
+    let p = Params {}
+    verify.spec<Lend, LendState, LendAct>(Lend {
+        p: p, stale_health: stale, split_accrual: split, checks: checks
+    })
+        .try_explore(.{ name: "lending", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "a solvency check reading the live price can always liquidate what is underwater" {
+    lend_proof(false, false, LEND_STUCK | LEND_CONSERVED).assert_proved()
+}
+
+test "a stale solvency check strands an underwater position where nobody may seize it" {
+    lend_proof(true, false, LEND_STUCK).assert_violated()
+}
+
+test "interest written to one side of the ledger breaks debt conservation" {
+    lend_proof(false, true, LEND_CONSERVED).assert_violated()
+}
+
+// The two bugs are independent: each must break its own invariant and leave the other alone, or
+// the model is really one bug wearing two names.
+test "each lending bug breaks only its own invariant" {
+    lend_proof(true, false, LEND_CONSERVED).assert_proved()
+    lend_proof(false, true, LEND_STUCK).assert_proved()
+}

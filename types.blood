@@ -41,6 +41,12 @@ pub struct Params {
     pub leverage: u64 = 5
     /// CLOB: maintenance margin in basis points.
     pub mm_bps: u64 = 1_000
+    /// LENDING: collateral factor in basis points — how much of a collateral's value may be
+    /// borrowed against it. 80% is the usual figure for a blue-chip market.
+    pub cf_bps: u64 = 8_000
+    /// LENDING: interest added to the debt per accrual period, in buckets. One per period keeps
+    /// the clock visible in the trace without exploding the space.
+    pub rate: u64 = 1
     /// CLOB: posted collateral, and how far the book may travel from its start.
     pub collateral: u64 = 4
     pub price_band: u64 = 3

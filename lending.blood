@@ -1,0 +1,245 @@
+namespace breaker
+
+/// A money market: an interest-accrual clock, a solvency check, and a liquidation gate.
+///
+/// The three are separate systems pretending to be one, and the attack lives in the gap between
+/// them: the check decides whether a position *may* be liquidated, while the debt it is checking
+/// moves on the clock and the collateral it is checking moves on the price. `price` is what the
+/// collateral is really worth; `oracle` is the figure the solvency check reads, which is allowed
+/// to trail by `oracle_lag` moves before it must catch up.
+@derive(Copy, Eq, Hash, Show)
+pub struct LendState {
+    pub collateral: u64
+    /// The borrower's own debt.
+    pub debt: u64
+    /// The market's running total. Every path that touches one must touch the other.
+    pub total_debt: u64
+    pub price: u64
+    pub oracle: u64
+    /// Price moves since the oracle last caught up, capped by `Params.oracle_lag`.
+    pub lag_used: u64
+    /// Accrual periods elapsed, capped so the clock cannot run forever.
+    pub periods: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LendAct {
+    Post { amount: u64 }
+    /// Borrow straight to the limit the solvency check allows. A borrower who is about to be
+    /// underwater takes the maximum, so modelling smaller draws only widens the search without
+    /// reaching a state the maximum does not.
+    BorrowMax
+    /// Settles the whole debt, as a borrower closing out does. Partial repayment reaches no
+    /// state the full one does not: the gap this archetype is about opens between the price and
+    /// the oracle, not between two debt sizes.
+    Repay
+    /// One interest period. The debt grows; nothing else moves.
+    Accrue
+    /// The collateral loses a tick of value. Only downward: a rising market never strands a
+    /// liquidation, so the upward half of the band is dead weight in the search.
+    Drop
+    /// The oracle catches up to the real price.
+    Tick
+    Liquidate
+}
+
+/// Two independent bug toggles, both of them real money-market mitigations when switched off.
+///
+/// `stale_health` is the one behind four separate criticals in the corpus: the staleness guard
+/// that protects borrowers from a bad print also blocks the liquidation that protects the
+/// protocol. `split_accrual` is the highest-yield single pass in a lending audit — a path that
+/// writes one side of the debt and not the other.
+pub struct Lend {
+    pub p: Params
+    pub stale_health: bool
+    pub split_accrual: bool
+    pub checks: u8
+}
+
+/// `no_stuck_liquidation`: no sequence leaves a position underwater while liquidation refuses to
+/// run. The single most valuable property in a lending market.
+pub const LEND_STUCK: u8 = INV_A
+/// `debt_conservation`: the market's total equals the sum of its per-account debts.
+pub const LEND_CONSERVED: u8 = INV_B
+
+/// What the collateral is really worth, at the real price.
+pub fn lend_value(s: LendState) -> u64 { s.collateral * s.price }
+
+/// The price the solvency check decides on. The whole exploit is this one choice.
+pub fn lend_ref(m: Lend, s: LendState) -> u64 { if m.stale_health { s.oracle } else { s.price } }
+
+/// The most that may be owed against this collateral, as the solvency check sees it.
+pub fn lend_limit(m: Lend, s: LendState) -> u64 {
+    s.collateral * lend_ref(m, s) * m.p.cf_bps / 10_000u64
+}
+
+/// Whether the solvency check would let a liquidator in.
+pub fn lend_liquidatable(m: Lend, s: LendState) -> bool {
+    if s.debt == 0u64 { return false }
+    s.debt > lend_limit(m, s)
+}
+
+/// Whether the position is actually insolvent: the collateral no longer covers the debt at the
+/// price anyone would really pay for it. This reads `price`, never `oracle` — the question is
+/// about the world, not about what the contract believes.
+pub fn lend_underwater(s: LendState) -> bool {
+    if s.debt == 0u64 { return false }
+    s.debt > lend_value(s)
+}
+
+impl verify.Model<LendState, LendAct> for Lend {
+    fn init(m: Lend, mut out: Vec<LendState>) {
+        out.push(LendState {
+            collateral: 0u64, debt: 0u64, total_debt: 0u64
+            price: PRICE_START, oracle: PRICE_START, lag_used: 0u64
+            periods: 0u64
+        })
+    }
+
+    fn actions(m: Lend, s: LendState, mut out: Vec<LendAct>) {
+        if s.collateral == 0u64 {
+            for n in 1u64..(m.p.collateral + 1u64) { out.push(LendAct.Post { amount: n }) }
+        }
+        if s.collateral > 0u64 && s.debt == 0u64 { out.push(LendAct.BorrowMax) }
+        if s.debt > 0u64 {
+            out.push(LendAct.Repay)
+            if s.periods < m.p.oracle_lag { out.push(LendAct.Accrue) }
+            out.push(LendAct.Liquidate)
+        }
+        if s.price > PRICE_START - m.p.price_band { out.push(LendAct.Drop) }
+        if s.oracle != s.price { out.push(LendAct.Tick) }
+    }
+
+    fn step(m: Lend, s: LendState, a: LendAct) -> Option<LendState> {
+        match a {
+            LendAct.Post { amount } => {
+                if s.collateral != 0u64 || amount == 0u64 || amount > m.p.collateral { return .None }
+                .Some(LendState { collateral: amount, ..s })
+            }
+            LendAct.BorrowMax => {
+                if s.collateral == 0u64 || s.debt != 0u64 { return .None }
+                let draw = lend_limit(m, s)
+                if draw == 0u64 { return .None }
+                .Some(LendState { debt: draw, total_debt: s.total_debt + draw, ..s })
+            }
+            LendAct.Repay => {
+                if s.debt == 0u64 { return .None }
+                // The mitigation: a repayment settles both sides of the ledger. With the bug on,
+                // accrual already put them out of step, and this cannot bring them back.
+                .Some(LendState {
+                    debt: 0u64
+                    total_debt: if s.total_debt >= s.debt { s.total_debt - s.debt } else { 0u64 }
+                    ..s
+                })
+            }
+            LendAct.Accrue => {
+                if s.debt == 0u64 || s.periods >= m.p.oracle_lag { return .None }
+                let interest = m.p.rate
+                // The bug: interest lands on the borrower's debt but never reaches the market's
+                // total, so `totalBorrows` and the sum of per-account borrows drift apart.
+                .Some(LendState {
+                    debt: s.debt + interest
+                    total_debt: if m.split_accrual { s.total_debt } else { s.total_debt + interest }
+                    periods: s.periods + 1u64
+                    ..s
+                })
+            }
+            LendAct.Drop => {
+                if s.price <= PRICE_START - m.p.price_band { return .None }
+                if s.lag_used >= m.p.oracle_lag { return .None }
+                .Some(LendState { price: s.price - 1u64, lag_used: s.lag_used + 1u64, ..s })
+            }
+            LendAct.Tick => {
+                if s.oracle == s.price { return .None }
+                .Some(LendState { oracle: s.price, lag_used: 0u64, ..s })
+            }
+            LendAct.Liquidate => {
+                // The gate: the solvency check, not the real price, decides who may be seized.
+                if !lend_liquidatable(m, s) { return .None }
+                let repaid = if s.debt < lend_value(s) { s.debt } else { lend_value(s) }
+                .Some(LendState {
+                    debt: s.debt - repaid
+                    total_debt: if s.total_debt >= repaid { s.total_debt - repaid } else { 0u64 }
+                    collateral: 0u64
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(m: Lend, s: LendState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, LEND_STUCK) {
+            // Underwater and nobody may touch it: the loss is already real and the protocol's one
+            // remedy is unavailable. Every tick from here makes it worse.
+            if lend_underwater(s) && !lend_liquidatable(m, s) {
+                broken.push(verify.FailureId.invariant("no_stuck_liquidation", .Custom("underwater_but_not_liquidatable")))
+            }
+        }
+        if has(m.checks, LEND_CONSERVED) {
+            if s.total_debt != s.debt {
+                broken.push(verify.FailureId.invariant("debt_conservation", .Custom("total_debt_disagrees")))
+            }
+        }
+    }
+}
+
+impl verify.Named<LendAct> for Lend {
+    fn action_name(m: Lend, a: LendAct) -> str {
+        match a {
+            LendAct.Post { amount } => "post"
+            LendAct.BorrowMax => "borrow"
+            LendAct.Repay => "repay"
+            LendAct.Accrue => "accrue"
+            LendAct.Drop => "drop"
+            LendAct.Tick => "tick"
+            LendAct.Liquidate => "liquidate"
+        }
+    }
+}
+
+pub fn lend_act(a: LendAct) -> ActDesc {
+    match a {
+        LendAct.Post { amount } => ActDesc {
+            kind: "post", actor: "borrower", amount: amount
+            text: "borrower posts $amount collateral"
+        }
+        LendAct.BorrowMax => ActDesc {
+            kind: "borrow", actor: "borrower", text: "borrower draws the full limit"
+        }
+        LendAct.Repay => ActDesc {
+            kind: "repay", actor: "borrower", text: "borrower repays the debt in full"
+        }
+        LendAct.Accrue => ActDesc {
+            kind: "accrue", actor: "market", text: "one interest period accrues"
+        }
+        LendAct.Drop => ActDesc {
+            kind: "drop", actor: "market", text: "collateral loses a tick of value"
+        }
+        LendAct.Tick => ActDesc {
+            kind: "tick", actor: "market", text: "the oracle catches up to the real price"
+        }
+        LendAct.Liquidate => ActDesc {
+            kind: "liquidate", actor: "liquidator", text: "liquidator seizes the position"
+        }
+    }
+}
+
+pub fn lend_facts(m: Lend, s: LendState) -> Vec<Fact> {
+    [
+        fact("collateral", s.collateral)
+        fact("real price", s.price)
+        fact("price the check reads", lend_ref(m, s))
+        fact("collateral worth", lend_value(s))
+        fact("debt", s.debt)
+        fact("market total_debt", s.total_debt)
+        fact("borrow limit", lend_limit(m, s))
+        fact("underwater", if lend_underwater(s) { 1u64 } else { 0u64 })
+        fact("liquidation allowed", if lend_liquidatable(m, s) { 1u64 } else { 0u64 })
+    ]
+}
+
+/// What the borrower walks away with: debt still owed, less the collateral they can no longer
+/// retrieve. Positive means the market is carrying the difference.
+pub fn lend_profit(s: LendState) -> i64 {
+    s.debt.to_i64() - lend_value(s).to_i64()
+}

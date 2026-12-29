@@ -163,3 +163,44 @@ pub fn run_clob(p: Params, stale_margin: bool, checks: u8) -> Report {
     }
     Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
 }
+
+// --- Lending ---------------------------------------------------------------------------
+
+pub fn run_lend(p: Params, stale_health: bool, split_accrual: bool, checks: u8) -> Report {
+    let m = Lend { p: p, stale_health: stale_health, split_accrual: split_accrual, checks: checks }
+    let sp = verify.spec<Lend, LendState, LendAct>(Lend {
+        p: p, stale_health: stale_health, split_accrual: split_accrual, checks: checks
+    })
+    let got = sp.try_explore(.{
+        name: "lending", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<LendState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: lend_facts(m, s), broken: "", profit: lend_profit(s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: lend_act(acts[i])
+            facts: lend_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: lend_profit(s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}
