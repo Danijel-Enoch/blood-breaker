@@ -37,6 +37,9 @@ pub struct OrderEdge {
     /// How much better off `first`'s actor is by being sequenced ahead of `second`.
     pub gain: i64 = 0
     pub before: Vec<Fact> = []
+    /// How to get to the state the pair was found in. Without it a generated proof-of-concept
+    /// has nowhere to stand: the advantage is real at that state, not at deployment.
+    pub prefix: Vec<ActDesc> = []
     pub first: ActDesc = ActDesc { kind: "", actor: "", text: "" }
     pub second: ActDesc = ActDesc { kind: "", actor: "", text: "" }
     /// The state the pair was found in, replayed in the losing order so the two are comparable.
@@ -48,20 +51,30 @@ pub struct OrderEdge {
 /// Reachable states, breadth first, to the given caps. A deliberately separate walk from the
 /// safety search: the ordering question is shallow — it is about two pending transactions, not a
 /// long sequence — so it is cheaper to re-walk than to carry pairs through the main exploration.
+priv struct Walk<S, A> {
+    pub states: Vec<S> = []
+    /// `paths[i]` is the shortest action sequence from an initial state to `states[i]`.
+    pub paths: Vec<Vec<A>> = []
+}
+
 priv fn reachable<M: verify.Model<S, A>, S: std.Copy + std.Eq + std.Hash, A: std.Copy>(
     m: M, max_states: u64, max_depth: u64
-) -> Vec<S> {
+) -> Walk<S, A> {
     let seen: std.Set<S> = std.Set.new()
-    let out: Vec<S> = []
+    let out: Walk<S, A> = Walk {}
     let frontier: Vec<S> = []
+    let frontier_paths: Vec<Vec<A>> = []
     verify.Model.init(m, mut frontier)
     for i in 0u64..frontier.len() {
         seen.insert(frontier[i].clone())
-        out.push(frontier[i].clone())
+        out.states.push(frontier[i].clone())
+        out.paths.push([])
+        frontier_paths.push([])
     }
     let depth = 0u64
-    while depth < max_depth && frontier.len() > 0u64 && out.len() < max_states {
+    while depth < max_depth && frontier.len() > 0u64 && out.states.len() < max_states {
         let next: Vec<S> = []
+        let next_paths: Vec<Vec<A>> = []
         for i in 0u64..frontier.len() {
             let acts: Vec<A> = []
             verify.Model.actions(m, frontier[i], mut acts)
@@ -69,13 +82,19 @@ priv fn reachable<M: verify.Model<S, A>, S: std.Copy + std.Eq + std.Hash, A: std
                 let .Some(s2) = verify.Model.step(m, frontier[i], acts[j]) else { continue }
                 if seen.contains(s2) { continue }
                 seen.insert(s2.clone())
-                out.push(s2.clone())
+                let path: Vec<A> = []
+                for k in 0u64..frontier_paths[i].len() { path.push(frontier_paths[i][k].clone()) }
+                path.push(acts[j].clone())
+                out.states.push(s2.clone())
+                out.paths.push(path.clone())
                 next.push(s2.clone())
-                if out.len() >= max_states { break }
+                next_paths.push(move path)
+                if out.states.len() >= max_states { break }
             }
-            if out.len() >= max_states { break }
+            if out.states.len() >= max_states { break }
         }
         frontier = move next
+        frontier_paths = move next_paths
         depth = depth + 1u64
     }
     move out
@@ -90,10 +109,10 @@ priv fn reachable<M: verify.Model<S, A>, S: std.Copy + std.Eq + std.Hash, A: std
 pub fn order_scan<M: verify.Model<S, A> + Game<S, A>, S: std.Copy + std.Eq + std.Hash, A: std.Copy>(
     m: M, max_states: u64, max_depth: u64
 ) -> OrderEdge {
-    let states = reachable<M, S, A>(m, max_states, max_depth)
-    let best = OrderEdge { states: states.len() }
-    for i in 0u64..states.len() {
-        let s = states[i]
+    let walk = reachable<M, S, A>(m, max_states, max_depth)
+    let best = OrderEdge { states: walk.states.len() }
+    for i in 0u64..walk.states.len() {
+        let s = walk.states[i]
         let acts: Vec<A> = []
         verify.Model.actions(m, s, mut acts)
         for a in 0u64..acts.len() {
@@ -125,16 +144,23 @@ pub fn order_scan<M: verify.Model<S, A> + Game<S, A>, S: std.Copy + std.Eq + std
                     best = OrderEdge {
                         found: true, gain: gain
                         before: Game.facts_of(m, s)
+                        prefix: descs_of<M, S, A>(m, walk.paths[i])
                         first: da, second: db
                         if_first: Game.facts_of(m, won)
                         if_second: Game.facts_of(m, lost)
-                        states: states.len()
+                        states: walk.states.len()
                     }
                 }
             }
         }
     }
     move best
+}
+
+priv fn descs_of<M: Game<S, A>, S: std.Copy, A: std.Copy>(m: M, path: Vec<A>) -> Vec<ActDesc> {
+    let out: Vec<ActDesc> = []
+    for i in 0u64..path.len() { out.push(Game.desc_of(m, path[i])) }
+    move out
 }
 
 /// The ordering result as a `Report`, so it renders and reports through the same path as every
@@ -151,7 +177,13 @@ pub fn order_report(e: OrderEdge, label: str) -> Report {
     // Not a sequence: two alternative futures of the same state, rendered one after the other so
     // the numbers can be read side by side. Labelling them as ordinary steps would suggest the
     // second follows the first, which is the one thing that is not true here.
-    let steps: Vec<ReplayStep> = [
+    let steps: Vec<ReplayStep> = []
+    for i in 0u64..e.prefix.len() {
+        steps.push(ReplayStep {
+            act: e.prefix[i].clone(), facts: [], broken: "", profit: 0i64
+        })
+    }
+    let tail: Vec<ReplayStep> = [
         ReplayStep {
             act: ActDesc {
                 kind: "init", actor: ""
@@ -162,6 +194,7 @@ pub fn order_report(e: OrderEdge, label: str) -> Report {
         ReplayStep {
             act: ActDesc {
                 kind: e.first.kind.clone(), actor: e.first.actor.clone()
+                amount: e.first.amount, forward: e.first.forward
                 text: "if ${e.first.actor} is sequenced first, once settled"
             }
             facts: e.if_first.clone(), broken: "", profit: e.gain
@@ -169,11 +202,13 @@ pub fn order_report(e: OrderEdge, label: str) -> Report {
         ReplayStep {
             act: ActDesc {
                 kind: e.second.kind.clone(), actor: e.second.actor.clone()
+                amount: e.second.amount, forward: e.second.forward
                 text: "if ${e.second.actor} goes first instead, once settled"
             }
             facts: e.if_second.clone(), broken: label.clone(), profit: 0i64
         }
     ]
+    for i in 0u64..tail.len() { steps.push(tail[i].clone()) }
     Report {
         verdict: Verdict.Violated, detail: label.clone()
         states: e.states, edges: 0u64, depth: 2u32, steps: move steps

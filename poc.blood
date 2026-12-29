@@ -20,6 +20,11 @@ pub const CLAIM: str = "depositor kept their deposit"
 /// is what separates "the attack ran and did not work" from "the sequence never got that far".
 pub const CLAIM_CURVE: str = "curve still covers its holders"
 
+/// The ordering game's claim. A sequencing advantage is proved by running the *same* state twice
+/// in one test, so the assertion compares two real balances rather than trusting the model's
+/// arithmetic about either of them.
+pub const CLAIM_ORDER: str = "sequencing is worth nothing here"
+
 /// The assertion message the archetype's PoC carries.
 pub fn claim_of(s: Spec) -> str {
     if s.archetype == "bonding" { return CLAIM_CURVE.clone() }
@@ -250,6 +255,120 @@ priv fn sequence_only(s: Spec, r: Report) -> str {
 /// requires.
 pub fn poc_suite(s: Spec) -> str { "Breaker_${contract_of(s)}" }
 
+/// The ordering PoC is its own suite: it answers a different question about the same contract,
+/// and a project should be able to keep both without one overwriting the other.
+pub fn order_suite(s: Spec) -> str { "Breaker_${contract_of(s)}_Order" }
+
+pub fn order_path(s: Spec) -> str { std.path.join(s.root, "test/${order_suite(s)}.t.sol") }
+
+/// Two ERC-20s rather than one: a pool needs both sides, and the ordering question is about what
+/// one of them is worth after somebody else has traded.
+priv fn pool_interface(s: Spec) -> str {
+    let name = contract_of(s)
+    let out: str = "interface I$name {\n"
+    out.push("    function ${bind_or(s, "swap_forward", "swapXY(uint256)")} external returns (uint256);\n")
+    out.push("    function ${bind_or(s, "swap_back", "swapYX(uint256)")} external returns (uint256);\n")
+    out.push("}\n\n")
+    move out
+}
+
+/// One modelled swap as a real call.
+priv fn swap_call(s: Spec, a: ActDesc) -> str {
+    let sig = if a.forward {
+        bind_or(s, "swap_forward", "swapXY(uint256)")
+    } else {
+        bind_or(s, "swap_back", "swapYX(uint256)")
+    }
+    let who = if a.actor == "attacker" { "attacker" } else { "trader" }
+    "        vm.prank($who);\n        target.${call_name(sig)}(${a.amount});\n"
+}
+
+/// The ordering proof-of-concept.
+///
+/// `vm.snapshotState` is what makes this provable at all: the two orderings are two futures of
+/// one state, so the test runs them both from the same point and compares. Nothing here asserts
+/// that a bug exists — the pool may be flawless — only that going first is worth something, which
+/// is a fact about the deployed curve and not about the model.
+priv fn amm_order_body(s: Spec, r: Report) -> str {
+    let name = contract_of(s)
+    let suite = order_suite(s)
+    let p = s.params.to_params()
+    let out: str = "contract $suite is Test {\n"
+    out.push("    I$name target;\n    BreakerToken tokenX;\n    BreakerToken tokenY;\n")
+    out.push("    address attacker = address(0xA11CE);\n")
+    out.push("    address trader = address(0xB0B);\n\n")
+    out.push("    function setUp() public {\n")
+    out.push("        tokenX = new BreakerToken();\n        tokenY = new BreakerToken();\n")
+    for i in 0u64..s.setup_extra.len() { out.push("        ${s.setup_extra[i]}\n") }
+    if s.deploy.len() > 0u64 {
+        out.push("        target = I$name(${s.deploy});\n")
+    } else {
+        out.push("        // EDIT ME if the constructor takes anything else; `deploy` in the spec overrides this.\n")
+        out.push("        target = I$name(deployCode(\"$name.sol:$name\", abi.encode(address(tokenX), address(tokenY))));\n")
+    }
+    out.push("        tokenX.mint(address(target), ${p.reserve});\n")
+    out.push("        tokenY.mint(address(target), ${p.reserve});\n")
+    out.push("        tokenX.mint(attacker, ${p.attacker_funds});\n")
+    out.push("        tokenX.mint(trader, ${p.victim_funds});\n")
+    out.push("        vm.startPrank(attacker);\n")
+    out.push("        tokenX.approve(address(target), type(uint256).max);\n")
+    out.push("        tokenY.approve(address(target), type(uint256).max);\n        vm.stopPrank();\n")
+    out.push("        vm.startPrank(trader);\n")
+    out.push("        tokenX.approve(address(target), type(uint256).max);\n")
+    out.push("        tokenY.approve(address(target), type(uint256).max);\n        vm.stopPrank();\n")
+    out.push("    }\n\n")
+
+    out.push("    /// What the attacker is holding, both sides valued alike — the same measure the\n")
+    out.push("    /// model compares, so the two cannot disagree about what \"ahead\" means.\n")
+    out.push("    function held() internal view returns (uint256) {\n")
+    out.push("        return tokenX.balanceOf(attacker) + tokenY.balanceOf(attacker);\n    }\n\n")
+
+    out.push("    function test_breaker_order_advantage() public {\n")
+    // Everything before the pair: both orderings start from the same place.
+    let pending_a = ActDesc { kind: "", actor: "", text: "" }
+    let pending_b = ActDesc { kind: "", actor: "", text: "" }
+    let seen_pending = false
+    for i in 0u64..r.steps.len() {
+        let a = r.steps[i].act
+        if a.kind == "init" { seen_pending = true; continue }
+        if !seen_pending {
+            out.push("        // ${a.text}\n")
+            out.push(swap_call(s, a))
+        } else if pending_a.kind.len() == 0u64 {
+            pending_a = a.clone()
+        } else {
+            pending_b = a.clone()
+        }
+    }
+    out.push("\n        uint256 snap = vm.snapshotState();\n\n")
+    out.push("        // Ordering one: the ${pending_a.actor} is sequenced first.\n")
+    out.push(swap_call(s, pending_a))
+    out.push(swap_call(s, pending_b))
+    out.push("        uint256 goingFirst = held();\n\n")
+    out.push("        vm.revertToState(snap);\n\n")
+    out.push("        // Ordering two: the same two transactions, the other way round.\n")
+    out.push(swap_call(s, pending_b))
+    out.push(swap_call(s, pending_a))
+    out.push("        uint256 goingSecond = held();\n\n")
+    out.push("        // If these are equal, sequencing is free here and the model was wrong about\n")
+    out.push("        // this contract. If the first is larger, somebody will pay the difference.\n")
+    out.push("        assertGt(goingFirst, goingSecond, \"$CLAIM_ORDER\");\n")
+    out.push("    }\n}\n")
+    move out
+}
+
+/// The ordering PoC, where the archetype has a venue the generator can stand up.
+pub fn poc_order_solidity(s: Spec, r: Report) -> str {
+    if s.archetype == "amm" {
+        let out: str = header(s, r)
+        out.push(mock_erc20())
+        out.push(pool_interface(s))
+        out.push(amm_order_body(s, r))
+        return move out
+    }
+    sequence_only(s, r)
+}
+
 pub fn poc_path(s: Spec) -> str { std.path.join(s.root, "test/${poc_suite(s)}.t.sol") }
 
 pub fn poc_solidity(s: Spec, r: Report) -> str {
@@ -321,6 +440,60 @@ pub fn call_name(signature: str) -> str {
 }
 
 pub fn ReplayStep.n_label(st: ReplayStep, i: u64) -> str { "step $i: " }
+
+/// Runs the ordering proof-of-concept and lets `forge` decide, exactly as `verify_poc` does for
+/// a safety finding. Until this runs, an ordering advantage is the model's arithmetic about a
+/// curve it was told to assume; afterwards it is a measurement of the deployed one.
+pub fn verify_order_poc(s: Spec, r: Report) -> Finding
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let base = s.order_finding(r)
+    if !(r.verdict is Verdict.Violated) { return move base }
+    if s.archetype != "amm" {
+        base.detail = "${base.detail}\nNo ordering PoC is generated for the ${s.archetype} archetype: reproducing it needs ${venue_of(s)}."
+        return move base
+    }
+
+    let path = order_path(s)
+    let dir = std.path.parent(path) ?? s.root.clone()
+    ignore_io(try std.sys.Fs.make_dir_all(dir))
+    let .Ok(_) = try std.sys.write_text(path, poc_order_solidity(s, r)) else {
+        base.detail = "${base.detail} (could not write the ordering PoC to $path)"
+        return move base
+    }
+
+    if !have("forge") {
+        base.detail = "${base.detail}\nOrdering PoC written to $path, but forge is not installed to run it."
+        return move base
+    }
+
+    let got = run("forge", ["test", "--match-contract", "^${order_suite(s)}$"], s.root)
+    if got.ok {
+        // Deliberately high rather than critical. An ordering advantage that reproduces is a
+        // real, measured cost the protocol imposes — but both orderings are legal, nothing was
+        // stolen, and filing it level with a drained vault would be dishonest.
+        base.severity = Severity.High.label()
+        base.confidence = "confirmed"
+        base.title = "CONFIRMED on-chain: being sequenced first is worth ${r.steps[r.steps.len() - 2u64].profit} here"
+        base.detail = "${base.detail}\nBoth orderings were replayed against the real contract from one state, and going first measurably paid. PoC: $path"
+    } else if got.out.contains(CLAIM_ORDER) {
+        discard_poc(path)
+        base.severity = Severity.Info.label()
+        base.confidence = "refuted"
+        base.title = "refuted on the real contract: sequencing buys nothing here"
+        base.detail = "${base.detail}\nBoth orderings ran in full against the real contract and left the attacker equally well off, so the advantage is an artefact of the archetype rather than a property of this code."
+    } else if got.out.contains("[FAIL") {
+        discard_poc(path)
+        base.confidence = "inconclusive"
+        base.title = "inconclusive: the ordering pair never executed"
+        base.detail = "${base.detail}\nThe PoC compiled, but one of the two orderings reverted before it could be compared, so nothing was learned. Usually the pool needs setup the harness does not do.\n${fail_line(got.out)}"
+    } else {
+        discard_poc(path)
+        base.confidence = "low"
+        base.detail = "${base.detail}\nThe ordering PoC did not compile, so nothing is decided either way.\n${first_line(got.out)}"
+    }
+    move base
+}
 
 /// Writes the PoC into the project and runs it. This is the step that turns a model finding into
 /// a fact: `forge` executes the sequence against the real contract and its verdict, not the

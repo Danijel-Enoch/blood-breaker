@@ -273,6 +273,48 @@ measured after settlement**: a margin book's game needs three steps (a fill move
 mark catches up, the loss becomes real on liquidation), so measured immediately both orderings
 look identical and the game vanishes.
 
+### Proving a game
+
+A game-theoretic finding is a hypothesis like any other, and the same rule applies: only `forge`
+can turn it into a fact. `breaker verify` adjudicates `amm` ordering findings by running **both
+orderings from one state** in a single test, using `vm.snapshotState` to rewind between them:
+
+```solidity
+uint256 snap = vm.snapshotState();
+
+vm.prank(attacker); target.swapXY(3);     // ordering one
+vm.prank(trader);   target.swapXY(2);
+uint256 goingFirst = held();
+
+vm.revertToState(snap);
+
+vm.prank(trader);   target.swapXY(2);     // the same two, the other way round
+vm.prank(attacker); target.swapXY(3);
+uint256 goingSecond = held();
+
+assertGt(goingFirst, goingSecond, "sequencing is worth nothing here");
+```
+
+Nothing there asserts a bug. It measures what priority is worth on the deployed curve, and the
+two fixtures settle it both ways:
+
+```
+$ breaker verify pool.model.json         # a correctly written constant-product pool
+  high     CONFIRMED on-chain: being sequenced first is worth 1 here
+
+$ breaker verify poolfixed.model.json    # the same two tokens at a fixed 1:1 rate
+  info     refuted on the real contract: sequencing buys nothing here
+```
+
+`Pool.sol` has **no planted bug** — unlike every other fixture here, there is nothing in it to
+patch. That is the finding: a price that depends on who trades first costs the people trading,
+and the cost is measurable. `PoolFixed.sol` exists to keep the scan honest, because one that
+reports an ordering advantage against every contract is reporting its own archetype rather than
+anybody's code. A test holds both directions.
+
+Confirmed ordering findings are filed **high**, not critical: both orderings are legal and
+nothing was stolen, so filing them level with a drained vault would be dishonest.
+
 The incentive questions each archetype poses are listed by `breaker archetypes` as `check_3`.
 Where an archetype has no `check_3`, the game has not been modelled yet — not that there isn't one.
 
@@ -320,7 +362,8 @@ result is evidence rather than a guarantee.
   advanceable interest clock for `lending`, a drivable validator report for `staking`. A generated harness standing those up would be asserting against
   its own mock, so each emits the sequence as a checklist naming what it would need. In practice a
   finding from either can never get past `unverified`: treat it as a lead to chase by hand, never
-  as a result. `vault` and `bonding` have PoC generators, so only those two reach `confirmed`.
+  as a result. `vault` and `bonding` have PoC generators for their safety findings, and `amm` has
+  one for its ordering finding, so those are the three that reach `confirmed`.
 - **The Solana half is lexical**, not dataflow. See above.
 - **Nothing reads deployed bytecode.** Source and build artefacts only.
 
@@ -350,7 +393,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-58 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+59 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.

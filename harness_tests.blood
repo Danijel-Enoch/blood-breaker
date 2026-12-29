@@ -69,6 +69,38 @@ pub fn curve_fixture(contract: str) -> Spec {
     }
 }
 
+/// The constant-product pool fixtures, asked only the ordering question.
+pub fn pool_fixture(contract: str) -> Spec {
+    Spec {
+        archetype: "amm", chain: "evm", root: "fixtures/evm"
+        path: "src/$contract.sol", contract: contract.clone()
+        bug_1: false, bug_2: false, bug_3: false
+        check_1: false, check_2: false, check_3: true
+        params: SpecParams {
+            reserve: 10, trade_cap: 3, attacker_funds: 4, victim_funds: 3
+            max_depth: 6, max_states: 20_000
+        }
+        bindings: [
+            Binding { action: "swap_forward", call: "swapXY(uint256)" }
+            Binding { action: "swap_back", call: "swapYX(uint256)" }
+        ]
+    }
+}
+
+/// The same contract as `expect_poc`, for the ordering game: a game-theoretic finding has to be
+/// adjudicated by forge or it is just the model's arithmetic about a curve nobody deployed.
+pub fn expect_order(s: Spec, confidence: str, severity: str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(g) = s.order_game() else { assert false; return }
+    let f = verify_order_poc(s, g)
+    assert f.confidence == confidence
+    assert f.severity == severity
+    if confidence == "confirmed" {
+        assert exists(order_path(s))
+    } else {
+        assert !exists(order_path(s))
+    }
+}
+
 // --- the four verdicts, one fixture each ------------------------------------------------
 
 // The test that matters most: BloodBreaker must confirm an attack on the vulnerable contract and
@@ -116,5 +148,16 @@ test "the curve drain confirms on the vulnerable curve and is refuted on the pat
         if !forge_ready() { return }
         expect_poc(curve_fixture("Curve"), "confirmed", Severity.Critical.label())
         expect_poc(curve_fixture("CurveFixed"), "refuted", Severity.Info.label())
+    }
+}
+
+// A game-theoretic finding is a hypothesis until forge runs both orderings from one state and
+// measures the difference. The pair matters more here than anywhere else in this tool: a scan
+// that reports an ordering advantage against every contract is reporting its own archetype.
+test "sequencing pays on a curve and buys nothing on a fixed-rate pool" {
+    provide { std.sys.Host } {
+        if !forge_ready() { return }
+        expect_order(pool_fixture("Pool"), "confirmed", Severity.High.label())
+        expect_order(pool_fixture("PoolFixed"), "refuted", Severity.Info.label())
     }
 }
