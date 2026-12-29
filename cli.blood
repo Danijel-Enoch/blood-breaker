@@ -136,11 +136,11 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio 
 priv fn cmd_scaffold(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let pos = operands(args)
     if pos.len() == 0u64 {
-        std.sys.Stdio.eprintln("breaker scaffold: want an archetype (vault, amm, margin, lending or bonding)")
+        std.sys.Stdio.eprintln("breaker scaffold: want an archetype (vault, amm, margin, lending, bonding or staking)")
         return EXIT_USAGE
     }
     let archetype = pos[0u64]
-    if archetype != "vault" && archetype != "amm" && archetype != "margin" && archetype != "lending" && archetype != "bonding" {
+    if archetype != "vault" && archetype != "amm" && archetype != "margin" && archetype != "lending" && archetype != "bonding" && archetype != "staking" {
         std.sys.Stdio.eprintln("breaker scaffold: unknown archetype `$archetype`")
         return EXIT_USAGE
     }

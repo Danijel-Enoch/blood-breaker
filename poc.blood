@@ -161,6 +161,9 @@ priv fn venue_of(s: Spec) -> str {
     if s.archetype == "lending" {
         return "a price oracle the test can move and an interest clock it can advance"
     }
+    if s.archetype == "staking" {
+        return "a validator report the test can drive, both as a reward and as a slashing"
+    }
     "a live order book and a mark oracle"
 }
 

@@ -96,6 +96,7 @@ pub fn Spec.solve(s: Spec) -> Report {
     if s.archetype == "margin" { return run_clob(p, s.bug_1, checks) }
     if s.archetype == "lending" { return run_lend(p, s.bug_1, s.bug_2, checks) }
     if s.archetype == "bonding" { return run_curve(p, s.bug_1, s.bug_2, checks) }
+    if s.archetype == "staking" { return run_stake(p, s.bug_1, s.bug_2, checks) }
     run_vault(p, s.bug_1, s.bug_2, checks)
 }
 
@@ -129,7 +130,13 @@ pub fn archetype_help() -> str {
     out.push("           bug_2  graduation is never latched, so the sweep can run again\n")
     out.push("           check_1 collateral_covers_redeemable  the curve can always pay the walk back down\n")
     out.push("           check_2 graduate_once       the sale migrates at most once\n")
-    out.push("           actions buy, sell, graduate\n")
+    out.push("           actions buy, sell, graduate\n\n")
+    out.push("staking  liquid staking token — pooled assets, issued shares, a withdrawal queue\n")
+    out.push("           bug_1  an exit burns shares without setting aside the assets they were worth\n")
+    out.push("           bug_2  a slashing spares the queue, so live holders absorb the whole loss\n")
+    out.push("           check_1 rate_only_moves_on_report  the holder's claim moves only on a reward or penalty\n")
+    out.push("           check_2 queue_fully_backed         the queue is owed no more than is set aside for it\n")
+    out.push("           actions stake, request, claim, report\n")
     move out
 }
 
@@ -142,6 +149,15 @@ pub fn scaffold(archetype: str, root: str, contract: str) -> Spec {
             Binding { action: "swap_forward", call: "" }
             Binding { action: "swap_back", call: "" }
             Binding { action: "reserves", call: "" }
+        ]
+    } else if archetype == "staking" {
+        s.bindings = [
+            Binding { action: "stake", call: "" }
+            Binding { action: "request", call: "" }
+            Binding { action: "claim", call: "" }
+            Binding { action: "report", call: "" }
+            Binding { action: "shares", call: "" }
+            Binding { action: "total_assets", call: "" }
         ]
     } else if archetype == "bonding" {
         s.bindings = [

@@ -124,6 +124,7 @@ semantics and the invariants; you say which real function plays each role.
 | `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position` |
 | `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation` |
 | `bonding` | launchpad curve — buy, sell, graduate | `collateral_covers_redeemable`, `graduate_once` |
+| `staking` | liquid staking token — stake, request, claim, report | `rate_only_moves_on_report`, `queue_fully_backed` |
 
 Each carries switchable weaknesses. Leave them on to ask *is this reachable at all*; switch one
 off to ask *does my mitigation actually close it*. `breaker archetypes` prints the full list.
@@ -239,9 +240,9 @@ result is evidence rather than a guarantee.
   Anything needing more than a constructor reaches `inconclusive`, and you finish the `setUp`
   yourself via `imports`, `setup_extra` and `deploy` in the spec, or with `breaker poc -o`.
 - **No Halmos or Anchor integration**, despite both being useful here.
-- **No PoC for `margin` or `lending`.** Reproducing them needs a venue the generator cannot stand
-  up — a live order book and a mark oracle for `margin`, a movable price oracle and an advanceable
-  interest clock for `lending`. A generated harness standing those up would be asserting against
+- **No PoC for `margin`, `lending` or `staking`.** Reproducing them needs a venue the generator
+  cannot stand up — a live order book and a mark oracle for `margin`, a movable price oracle and an
+  advanceable interest clock for `lending`, a drivable validator report for `staking`. A generated harness standing those up would be asserting against
   its own mock, so each emits the sequence as a checklist naming what it would need. In practice a
   finding from either can never get past `unverified`: treat it as a lead to chase by hand, never
   as a result. `vault` and `bonding` have PoC generators, so only those two reach `confirmed`.
@@ -260,6 +261,7 @@ engine.blood     bounded exploration and deterministic replay
 amm/vault/clob   the protocol archetypes and their invariants
 lending.blood    money market: accrual clock, solvency check, liquidation gate
 bonding.blood    launchpad curve: mint up it, burn down it, graduate once
+staking.blood    liquid staking: pooled assets, issued shares, a withdrawal queue
 poc.blood        attack -> Foundry test, and the forge verdict
 finding.blood    the one schema every adapter lands in
 report.blood     text and JSON rendering
@@ -272,7 +274,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-45 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+51 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.

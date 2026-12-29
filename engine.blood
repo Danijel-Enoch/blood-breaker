@@ -245,3 +245,44 @@ pub fn run_curve(p: Params, sell_offset: bool, unlatched_graduation: bool, check
     }
     Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
 }
+
+// --- Staking / LST ---------------------------------------------------------------------
+
+pub fn run_stake(p: Params, queue_moves_rate: bool, penalty_spares_queue: bool, checks: u8) -> Report {
+    let m = Stake { p: p, queue_moves_rate: queue_moves_rate, penalty_spares_queue: penalty_spares_queue, checks: checks }
+    let sp = verify.spec<Stake, StakeState, StakeAct>(Stake {
+        p: p, queue_moves_rate: queue_moves_rate, penalty_spares_queue: penalty_spares_queue, checks: checks
+    })
+    let got = sp.try_explore(.{
+        name: "staking", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<StakeState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: stake_facts(m, s), broken: "", profit: stake_profit(m, s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: stake_act(acts[i])
+            facts: stake_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: stake_profit(m, s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}

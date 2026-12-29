@@ -1,0 +1,35 @@
+namespace breaker
+
+priv fn stake_proof(queue_rate: bool, spare: bool, checks: u8) -> verify.Proof<StakeAct> {
+    let p = Params {}
+    verify.spec<Stake, StakeState, StakeAct>(Stake {
+        p: p, queue_moves_rate: queue_rate, penalty_spares_queue: spare, checks: checks
+    })
+        .try_explore(.{ name: "staking", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "an exit that takes its assets with it leaves everyone else's rate alone" {
+    stake_proof(false, false, STK_RATE | STK_BACKED).assert_proved()
+}
+
+test "burning shares without releasing their assets moves the rate on a queue operation" {
+    stake_proof(true, false, STK_RATE).assert_violated()
+}
+
+test "a slashing that spares the queue promises more than the pool holds" {
+    stake_proof(false, true, STK_BACKED).assert_violated()
+}
+
+// A spared penalty is purely a backing failure: it leaves the rate exactly where the report put
+// it, which is why it survives a review that only watches the share price.
+test "a spared penalty never moves the rate" {
+    stake_proof(false, true, STK_RATE).assert_proved()
+}
+
+// The other direction is not symmetric, and saying so beats pretending it is: burning shares
+// without setting their assets aside is both a rate move and an unbacked promise, so it breaks
+// this invariant too.
+test "burning shares without releasing their assets also leaves the queue unbacked" {
+    stake_proof(true, false, STK_BACKED).assert_violated()
+}

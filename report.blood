@@ -67,10 +67,13 @@ pub fn join(xs: Vec<str>, sep: str) -> str {
     move out
 }
 
+/// Pads to `width`, and always leaves at least one trailing space: a label as long as the column
+/// would otherwise run straight into its value with nothing between them.
 pub fn pad_right(s: str, width: u64) -> str {
     let out: str = s.clone()
     let n = s.len()
     while out.len() < width && out.len() - n < width { out.push(" ") }
+    if out.len() == n { out.push(" ") }
     move out
 }
 

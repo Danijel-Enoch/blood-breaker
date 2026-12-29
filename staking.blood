@@ -1,0 +1,274 @@
+namespace breaker
+
+/// A liquid staking token: assets are pooled, shares are issued against them, and exits go
+/// through a withdrawal queue rather than straight back out.
+///
+/// The share rate is `pooled / supply`, and it is the only number every holder shares. It is
+/// allowed to move when the validators earn or are slashed, and at no other time.
+///
+/// That is measured through the honest holder's claim rather than the rate itself. Comparing
+/// rates directly cannot work: every rounding-down conversion nudges the rate a little in the
+/// pool's favour, which is correct 4626 behaviour, so an exact comparison calls correct code
+/// broken and a tolerant one needs a tolerance on a ratio. `hold_mark` records what the holder
+/// could claim as of the last report, and the invariant allows it to drift by the rounding
+/// quantum and no further — the same allowance, for the same reason, as the vault archetype.
+@derive(Copy, Eq, Hash, Show)
+pub struct StakeState {
+    /// Everything the protocol holds, queued exits included. Assets leaving `pooled` for the
+    /// queue are still here: they have stopped backing live shares, not stopped existing.
+    pub held: u64
+    /// The slice of `held` that backs live shares, and so the numerator of the rate.
+    pub pooled: u64
+    pub supply: u64
+    pub atk_shares: u64
+    pub hold_shares: u64
+    /// Shares handed to the queue and no longer counted as live.
+    pub queued: u64
+    /// Assets the queue has promised to pay out for them.
+    pub promised: u64
+    /// What the honest holder could claim as of the last reward or penalty.
+    pub hold_mark: u64
+    pub reports: u64
+    pub atk_in: bool
+    pub hold_in: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum StakeAct {
+    Stake { who: u8, amount: u64 }
+    /// Queue the caller's whole balance for exit.
+    Request { who: u8 }
+    /// Pay out a queued exit.
+    Claim
+    /// The validators report: `down` is a slashing, otherwise a reward.
+    Report { down: bool }
+}
+
+pub const STK_ATK: u8 = 0
+pub const STK_HOLD: u8 = 1
+
+/// Two switchable weaknesses, both of them real LST mitigations when off.
+///
+/// `queue_moves_rate` is a request that burns shares without setting aside the assets they were
+/// worth, so everyone else's rate jumps the moment somebody leaves. `penalty_spares_queue` is a
+/// slashing applied only to live shares, so whoever is already in the queue is made whole and the
+/// remaining holders absorb their share of the loss as well as their own.
+pub struct Stake {
+    pub p: Params
+    pub queue_moves_rate: bool
+    pub penalty_spares_queue: bool
+    pub checks: u8
+}
+
+/// `rate_only_moves_on_report`: the share rate is unchanged since the last reward or penalty.
+pub const STK_RATE: u8 = INV_A
+/// `queue_fully_backed`: the assets promised to the queue are actually held.
+pub const STK_BACKED: u8 = INV_B
+
+/// Shares minted for `amount` assets, rounded down, with the usual virtual offset.
+pub fn stake_to_shares(s: StakeState, amount: u64) -> u64 {
+    amount * (s.supply + 1u64) / (s.pooled + 1u64)
+}
+
+/// Assets released for `shares`, rounded down.
+pub fn stake_to_assets(s: StakeState, shares: u64) -> u64 {
+    shares * (s.pooled + 1u64) / (s.supply + 1u64)
+}
+
+priv fn stk_shares_of(s: StakeState, who: u8) -> u64 {
+    if who == STK_ATK { s.atk_shares } else { s.hold_shares }
+}
+
+priv fn stk_funds_of(m: Stake, who: u8) -> u64 {
+    if who == STK_ATK { m.p.attacker_funds } else { m.p.victim_funds }
+}
+
+/// What the honest holder could withdraw right now.
+pub fn stake_hold_claim(s: StakeState) -> u64 { stake_to_assets(s, s.hold_shares) }
+
+/// Whether the holder's claim is still where the last report left it, give or take the rounding
+/// quantum that every conversion is allowed to strand.
+pub fn stake_rate_held(m: Stake, s: StakeState) -> bool {
+    stake_hold_claim(s) <= s.hold_mark + m.p.dust
+}
+
+impl verify.Model<StakeState, StakeAct> for Stake {
+    fn init(m: Stake, mut out: Vec<StakeState>) {
+        out.push(StakeState {
+            held: 0u64, pooled: 0u64, supply: 0u64, atk_shares: 0u64, hold_shares: 0u64
+            queued: 0u64, promised: 0u64
+            hold_mark: 0u64, reports: 0u64
+            atk_in: false, hold_in: false
+        })
+    }
+
+    fn actions(m: Stake, s: StakeState, mut out: Vec<StakeAct>) {
+        // Each staker enters once. Repeated entry and exit is not the threat being modelled, and
+        // it buries the rate move under a cloud of rounding residue.
+        for n in 1u64..(m.p.trade_cap + 1u64) {
+            if !s.atk_in && n <= m.p.attacker_funds { out.push(StakeAct.Stake { who: STK_ATK, amount: n }) }
+            if !s.hold_in && n <= m.p.victim_funds { out.push(StakeAct.Stake { who: STK_HOLD, amount: n }) }
+        }
+        if s.atk_shares > 0u64 { out.push(StakeAct.Request { who: STK_ATK }) }
+        if s.hold_shares > 0u64 { out.push(StakeAct.Request { who: STK_HOLD }) }
+        if s.queued > 0u64 || s.promised > 0u64 { out.push(StakeAct.Claim) }
+        // The validators keep staking whatever the queue is still waiting on, so a report can
+        // land after everyone has queued — which is exactly when a spared penalty has nowhere to
+        // fall but the queue.
+        if s.reports < 2u64 && (s.supply > 0u64 || s.queued > 0u64) {
+            out.push(StakeAct.Report { down: false })
+            out.push(StakeAct.Report { down: true })
+        }
+    }
+
+    fn step(m: Stake, s: StakeState, a: StakeAct) -> Option<StakeState> {
+        match a {
+            StakeAct.Stake { who, amount } => {
+                if amount == 0u64 || amount > stk_funds_of(m, who) { return .None }
+                if who == STK_ATK && s.atk_in { return .None }
+                if who == STK_HOLD && s.hold_in { return .None }
+                let minted = stake_to_shares(s, amount)
+                if minted == 0u64 { return .None }
+                let next = StakeState {
+                    held: s.held + amount
+                    pooled: s.pooled + amount, supply: s.supply + minted
+                    ..s
+                }
+                if who == STK_ATK {
+                    .Some(StakeState { atk_shares: next.atk_shares + minted, atk_in: true, ..next })
+                } else {
+                    // The holder's claim starts at what they just paid for.
+                    let joined = StakeState { hold_shares: next.hold_shares + minted, hold_in: true, ..next }
+                    .Some(StakeState { hold_mark: stake_hold_claim(joined), ..joined })
+                }
+            }
+            StakeAct.Request { who } => {
+                let shares = stk_shares_of(s, who)
+                if shares == 0u64 { return .None }
+                let owed = stake_to_assets(s, shares)
+                // The mitigation: the assets the exiting shares were worth leave the pool with
+                // them. With the bug on, the shares are burned and the assets stay behind, so
+                // every remaining holder's slice silently grows.
+                let leaves = if m.queue_moves_rate { 0u64 } else { owed }
+                // `hold_mark` is deliberately left alone: somebody else leaving is not a reward,
+                // so whatever it does to the holder's claim is what this invariant is watching for.
+                let next = StakeState {
+                    pooled: s.pooled - leaves, supply: s.supply - shares
+                    queued: s.queued + shares, promised: s.promised + owed
+                    ..s
+                }
+                if who == STK_ATK {
+                    .Some(StakeState { atk_shares: 0u64, ..next })
+                } else {
+                    .Some(StakeState { hold_shares: 0u64, ..next })
+                }
+            }
+            StakeAct.Claim => {
+                if s.queued == 0u64 && s.promised == 0u64 { return .None }
+                // A queue that cannot pay reverts rather than underflowing: the state worth
+                // reaching is the one where the promise outruns the assets, and the invariant
+                // names that directly.
+                if s.promised > s.held { return .None }
+                .Some(StakeState { held: s.held - s.promised, queued: 0u64, promised: 0u64, ..s })
+            }
+            StakeAct.Report { down } => {
+                if s.reports >= 2u64 { return .None }
+                if s.supply == 0u64 && s.queued == 0u64 { return .None }
+                let delta = m.p.rate
+                if down {
+                    if s.held < delta { return .None }
+                    // A loss falls on the live stake first. What the live stake cannot absorb has
+                    // to fall on the queue, because the same validators are backing it.
+                    let on_live = if s.pooled >= delta { delta } else { s.pooled }
+                    let spill = delta - on_live
+                    // The mitigation: that spill reduces what the queue is owed. With the bug on
+                    // the queue is made whole and the loss has nowhere left to go.
+                    let on_queue = if m.penalty_spares_queue { 0u64 } else { spill }
+                    let after = StakeState {
+                        held: s.held - delta
+                        pooled: s.pooled - on_live
+                        promised: if s.promised >= on_queue { s.promised - on_queue } else { 0u64 }
+                        reports: s.reports + 1u64
+                        ..s
+                    }
+                    .Some(StakeState { hold_mark: stake_hold_claim(after), ..after })
+                } else {
+                    let after = StakeState {
+                        held: s.held + delta
+                        pooled: s.pooled + delta
+                        reports: s.reports + 1u64
+                        ..s
+                    }
+                    .Some(StakeState { hold_mark: stake_hold_claim(after), ..after })
+                }
+            }
+        }
+    }
+
+    fn check(m: Stake, s: StakeState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, STK_RATE) {
+            if !stake_rate_held(m, s) {
+                broken.push(verify.FailureId.invariant("rate_only_moves_on_report", .Custom("rate_moved_without_a_report")))
+            }
+        }
+        if has(m.checks, STK_BACKED) {
+            // What the queue is owed has to be sitting in the part of `held` that no longer
+            // backs live shares. Promising more than that is a loss already taken, whoever
+            // happens to claim first.
+            if s.promised > s.held - s.pooled {
+                broken.push(verify.FailureId.invariant("queue_fully_backed", .Custom("queue_promised_more_than_held")))
+            }
+        }
+    }
+}
+
+impl verify.Named<StakeAct> for Stake {
+    fn action_name(m: Stake, a: StakeAct) -> str {
+        match a {
+            StakeAct.Stake { who, amount } => "stake"
+            StakeAct.Request { who } => "request"
+            StakeAct.Claim => "claim"
+            StakeAct.Report { down } => "report"
+        }
+    }
+}
+
+priv fn stk_who(who: u8) -> str { if who == STK_ATK { "attacker" } else { "holder" } }
+
+pub fn stake_act(a: StakeAct) -> ActDesc {
+    match a {
+        StakeAct.Stake { who, amount } => ActDesc {
+            kind: "stake", actor: stk_who(who), amount: amount
+            text: "${stk_who(who)} stakes $amount"
+        }
+        StakeAct.Request { who } => ActDesc {
+            kind: "request", actor: stk_who(who)
+            text: "${stk_who(who)} queues their whole balance for exit"
+        }
+        StakeAct.Claim => ActDesc {
+            kind: "claim", actor: "queue", text: "the queued exit is paid out"
+        }
+        StakeAct.Report { down } => ActDesc {
+            kind: "report", actor: "validators"
+            text: if down { "the validators are slashed" } else { "the validators report a reward" }
+        }
+    }
+}
+
+pub fn stake_facts(m: Stake, s: StakeState) -> Vec<Fact> {
+    [
+        fact("assets held", s.held)
+        fact("backing live shares", s.pooled)
+        fact("shares outstanding", s.supply)
+        fact("attacker shares", s.atk_shares)
+        fact("holder shares", s.hold_shares)
+        fact("queued shares", s.queued)
+        fact("promised to the queue", s.promised)
+        fact("holder could claim", stake_hold_claim(s))
+        fact("claim at the last report", s.hold_mark)
+    ]
+}
+
+pub fn stake_profit(m: Stake, s: StakeState) -> i64 {
+    stake_to_assets(s, s.atk_shares).to_i64() + s.promised.to_i64() - m.p.attacker_funds.to_i64()
+}

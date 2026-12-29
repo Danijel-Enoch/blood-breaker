@@ -56,3 +56,10 @@ test "the exit threshold brackets what an agent should act on" {
     assert r.worst() > threshold("medium")
     assert r.worst() <= threshold("low")
 }
+
+// A fact label as wide as its column used to run straight into its value: `claim at last report2`.
+test "a label as long as its column still separates from its value" {
+    assert pad_right("short", 22u64).ends_with(" ")
+    assert pad_right("exactly twenty-two chr", 22u64) == "exactly twenty-two chr "
+    assert pad_right("a label past the column width", 22u64).ends_with(" ")
+}
