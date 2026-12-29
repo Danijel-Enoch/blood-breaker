@@ -1,0 +1,7 @@
+Package {
+    name: "breaker"
+    version: "0.1.0"
+    entry: "breaker.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "verify", source: .Blood }]
+}

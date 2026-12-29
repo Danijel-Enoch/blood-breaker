@@ -1,0 +1,164 @@
+namespace breaker
+
+/// A one-sided margin book. `book` is the price fills happen at; `oracle` is the mark the margin
+/// engine reads, which is allowed to trail the book by `oracle_lag` fills before it must catch up.
+/// Everything the bug needs is the gap between those two numbers.
+@derive(Copy, Eq, Hash, Show)
+pub struct ClobState {
+    pub book: u64
+    pub oracle: u64
+    /// Fills since the mark last caught up, capped by `Params.oracle_lag`.
+    pub lag_used: u64
+    pub size: u64
+    pub entry: u64
+    pub bad_debt: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClobAct {
+    Open { size: u64 }
+    /// One fill, moving the book a tick. Fills only happen while a position is open: the demo is
+    /// about a position being marked, and an idle book only widens the search.
+    Fill { down: bool }
+    /// The mark catches up to the book.
+    Tick
+    Liquidate
+}
+
+/// `stale_margin` is the injected bug: the margin check reads the lagging mark while fills, and
+/// therefore liquidations, settle at the book.
+pub struct Clob {
+    pub p: Params
+    pub stale_margin: bool
+    pub checks: u8
+}
+
+/// `no_bad_debt`: no liquidation ever settles below zero equity, so nothing is socialised.
+pub const CLOB_DEBT: u8 = INV_A
+/// `no_unbacked_position`: an open position is never worth less than nothing at the book price.
+pub const CLOB_BACKED: u8 = INV_B
+
+/// Position equity at `price`: posted collateral plus mark-to-market.
+pub fn clob_equity(m: Clob, s: ClobState, price: u64) -> i64 {
+    m.p.collateral.to_i64() + s.size.to_i64() * (price.to_i64() - s.entry.to_i64())
+}
+
+/// The maintenance requirement at `price`, in the same units as equity.
+pub fn clob_maintenance(m: Clob, s: ClobState, price: u64) -> i64 {
+    (s.size * price * m.p.mm_bps / 10_000u64).to_i64()
+}
+
+/// The price the margin engine decides on. The whole exploit is this one choice.
+pub fn clob_ref(m: Clob, s: ClobState) -> u64 { if m.stale_margin { s.oracle } else { s.book } }
+
+pub fn clob_liquidatable(m: Clob, s: ClobState) -> bool {
+    if s.size == 0u64 { return false }
+    let r = clob_ref(m, s)
+    clob_equity(m, s, r) < clob_maintenance(m, s, r)
+}
+
+impl verify.Model<ClobState, ClobAct> for Clob {
+    fn init(m: Clob, mut out: Vec<ClobState>) {
+        out.push(ClobState {
+            book: PRICE_START, oracle: PRICE_START, lag_used: 0u64
+            size: 0u64, entry: 0u64, bad_debt: 0u64
+        })
+    }
+
+    fn actions(m: Clob, s: ClobState, mut out: Vec<ClobAct>) {
+        if s.size == 0u64 {
+            for n in 1u64..(m.p.trade_cap + 1u64) {
+                if n * s.book <= m.p.leverage * m.p.collateral { out.push(ClobAct.Open { size: n }) }
+            }
+        } else {
+            out.push(ClobAct.Fill { down: true })
+            out.push(ClobAct.Fill { down: false })
+            out.push(ClobAct.Liquidate)
+        }
+        if s.oracle != s.book { out.push(ClobAct.Tick) }
+    }
+
+    fn step(m: Clob, s: ClobState, a: ClobAct) -> Option<ClobState> {
+        match a {
+            ClobAct.Open { size } => {
+                if s.size != 0u64 || size == 0u64 { return .None }
+                if size * s.book > m.p.leverage * m.p.collateral { return .None }
+                .Some(ClobState { size: size, entry: s.book, ..s })
+            }
+            ClobAct.Fill { down } => {
+                if s.size == 0u64 { return .None }
+                // A keeper is faster than the book: once the margin engine can see the position is
+                // under water, no further fill lands before the liquidation does. This is what
+                // makes the lag, rather than keeper laziness, the only thing under test.
+                if clob_liquidatable(m, s) { return .None }
+                // The mark must catch up before the book may run further ahead of it.
+                if s.lag_used >= m.p.oracle_lag { return .None }
+                let next = if down { s.book - 1u64 } else { s.book + 1u64 }
+                if next < PRICE_START - m.p.price_band || next > PRICE_START + m.p.price_band { return .None }
+                .Some(ClobState { book: next, lag_used: s.lag_used + 1u64, ..s })
+            }
+            ClobAct.Tick => {
+                if s.oracle == s.book { return .None }
+                .Some(ClobState { oracle: s.book, lag_used: 0u64, ..s })
+            }
+            ClobAct.Liquidate => {
+                if !clob_liquidatable(m, s) { return .None }
+                // Closing happens at the book, whatever price the margin engine believed.
+                let settled = clob_equity(m, s, s.book)
+                let shortfall = if settled < 0i64 { (0i64 - settled).to_u64() } else { 0u64 }
+                .Some(ClobState { size: 0u64, entry: 0u64, bad_debt: s.bad_debt + shortfall, ..s })
+            }
+        }
+    }
+
+    fn check(m: Clob, s: ClobState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, CLOB_DEBT) && s.bad_debt > 0u64 {
+            broken.push(verify.FailureId.invariant("no_bad_debt", .Custom("loss_socialised")))
+        }
+        if has(m.checks, CLOB_BACKED) && s.size > 0u64 && clob_equity(m, s, s.book) < 0i64 {
+            broken.push(verify.FailureId.invariant("no_unbacked_position", .Custom("equity_below_zero")))
+        }
+    }
+}
+
+impl verify.Named<ClobAct> for Clob {
+    fn action_name(m: Clob, a: ClobAct) -> str {
+        match a {
+            ClobAct.Open { size } => "open"
+            ClobAct.Fill { down } => "fill"
+            ClobAct.Tick => "mark"
+            ClobAct.Liquidate => "liquidate"
+        }
+    }
+}
+
+pub fn clob_act(a: ClobAct) -> ActDesc {
+    match a {
+        ClobAct.Open { size } => ActDesc {
+            kind: "open", actor: "attacker", amount: size, text: "trader opens $size at the book"
+        }
+        ClobAct.Fill { down } => ActDesc {
+            kind: "fill", actor: "market", amount: 1u64, forward: !down
+            text: if down { "book fills one tick down" } else { "book fills one tick up" }
+        }
+        ClobAct.Tick => ActDesc { kind: "mark", actor: "market", text: "mark catches up to the book" }
+        ClobAct.Liquidate => ActDesc {
+            kind: "liquidate", actor: "market", text: "keeper liquidates at the book"
+        }
+    }
+}
+
+pub fn clob_facts(m: Clob, s: ClobState) -> Vec<Fact> {
+    [
+        fact("book price", s.book)
+        fact("margin mark", s.oracle)
+        fact("position size", s.size)
+        fact_i("equity at book", if s.size > 0u64 { clob_equity(m, s, s.book) } else { 0i64 })
+        fact_i("maintenance req", if s.size > 0u64 { clob_maintenance(m, s, s.book) } else { 0i64 })
+        fact("bad debt", s.bad_debt)
+    ]
+}
+
+/// The exploit's payoff is the hole in the book, not a trader balance: whoever is left holding
+/// the other side of this position eats it.
+pub fn clob_profit(s: ClobState) -> i64 { s.bad_debt.to_i64() }

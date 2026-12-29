@@ -1,0 +1,35 @@
+namespace breaker
+
+/// Everything BloodBreaker shells out to goes through here, so there is exactly one place where
+/// an external tool can be missing, time out, or write something unexpected.
+@derive(std.Show)
+pub struct Run {
+    pub ok: bool
+    pub code: i32
+    pub out: str
+    pub err: str
+}
+
+/// Ten minutes: Slither on a large Foundry project is not fast, and a silent kill at a shorter
+/// budget would look like a clean scan.
+pub const RUN_BUDGET_NS: u64 = 600_000_000_000u64
+
+pub fn run(program: str, args: Vec<str>, cwd: str) -> Run needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() { cmd.args.push(args[i].clone()) }
+    if cwd.len() > 0u64 { cmd.cwd = cwd.clone() }
+    cmd.timeout_ns = RUN_BUDGET_NS
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code = match out.status { std.sys.Exit.Code(n) => n.to_i32(), _ => -1i32 }
+        Run { ok: code == 0i32, code: code, out: out.stdout.clone(), err: out.stderr.clone() }
+    } catch {
+        std.sys.IoError { .. } => Run { ok: false, code: -1i32, out: "", err: "could not run `$program`" }
+    }
+}
+
+/// Whether a program exists on PATH. Reported in the scan so a clean result is never confused
+/// with an analyser that was never installed.
+pub fn have(program: str) -> bool needs { std.sys.Process } {
+    run(program, ["--version"], "").code >= 0i32
+}

@@ -1,0 +1,6 @@
+/breaker
+/.blood/
+fixtures/evm/out/
+fixtures/evm/cache/
+fixtures/evm/lib/
+fixtures/*/target/

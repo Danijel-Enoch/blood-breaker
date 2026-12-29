@@ -1,0 +1,34 @@
+namespace breaker
+
+/// Every colour in BloodBreaker is a `ui.tokens` role, never a literal. Surfaces are `Tone`
+/// roles, text is `Ink` roles, and `SKIN` is the one theme handed to every `ui.kit` widget.
+pub const SKIN: ui.tokens.Theme = ui.tokens.Theme.Dark
+
+pub fn tone(role: ui.tokens.Tone) -> ui.Color {
+    ui.Color.from_rgb(SKIN.tone(role).rgb, 1.0)
+}
+
+pub fn ink(role: ui.tokens.Ink) -> ui.Color {
+    ui.Color.from_rgb(SKIN.ink(role).rgb, 1.0)
+}
+
+/// `ui.kit.card_toned` hardcodes `h: .Hug`, so the replay panel cannot stretch to the window.
+/// This is that card's `CardTone.Default` recipe with the height constraint relaxed, built from
+/// the same `ui.Theme` the kit itself reads so the two sit side by side without a seam.
+pub fn fill_card<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style.plain()
+        .with_radius(8.0)
+        .with_corners(.Rounded)
+        .with_pad_all(16.0)
+        .with_bg(t.surface)
+        .with_border(1.0, t.subtle.with_alpha(0.22)))
+    v.col(key, ui.Box { h: .Fill, gap: 10.0, style: st }) { mut v => body(mut v) }
+}
+
+/// shortcut: the browser host paints labels with `system-ui` while the wasm lays them out with its
+/// own metric tables, so every text run measures about one glyph narrower than it paints and the
+/// tail is clipped. Widening is not available inside `ui.kit` widgets, which size themselves, so
+/// every label handed to one gets trailing spaces to absorb the shortfall. Drop `pad` entirely
+/// once `ui.web` measures through the host canvas.
+pub fn pad(label: str) -> str { "$label  " }

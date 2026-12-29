@@ -1,0 +1,182 @@
+namespace breaker
+
+/// A model spec binds one built-in protocol archetype to one real contract. The archetype carries
+/// the semantics and the invariants; the binding says which real function plays each role. The
+/// checker then searches the archetype for an attack, and `poc.blood` compiles that attack into a
+/// Foundry test against the real contract, so the model only ever proposes and `forge` decides.
+@derive(std.Json)
+pub struct Binding {
+    /// Archetype action name -> the real function signature it calls.
+    pub action: str
+    pub call: str
+}
+
+@derive(std.Json)
+pub struct SpecParams {
+    pub reserve: u64 = 5
+    pub fee_bps: u64 = 0
+    pub trade_cap: u64 = 3
+    pub attacker_funds: u64 = 4
+    pub victim_funds: u64 = 3
+    pub oracle_lag: u64 = 3
+    pub leverage: u64 = 5
+    pub mm_bps: u64 = 1_000
+    pub collateral: u64 = 4
+    pub price_band: u64 = 3
+    pub dust: u64 = 1
+    pub max_depth: u64 = 18
+    pub max_states: u64 = 60_000
+}
+
+pub fn SpecParams.to_params(sp: SpecParams) -> Params {
+    Params {
+        reserve: sp.reserve, fee_bps: sp.fee_bps, trade_cap: sp.trade_cap
+        attacker_funds: sp.attacker_funds, victim_funds: sp.victim_funds
+        oracle_lag: sp.oracle_lag, leverage: sp.leverage, mm_bps: sp.mm_bps
+        collateral: sp.collateral, price_band: sp.price_band, dust: sp.dust
+        max_depth: sp.max_depth, max_states: sp.max_states
+    }
+}
+
+@derive(std.Json)
+pub struct Spec {
+    /// `amm`, `vault` or `margin`.
+    pub archetype: str = "vault"
+    /// `evm` or `solana`.
+    pub chain: str = "evm"
+    /// Project root, the directory holding `foundry.toml`.
+    pub root: str = "."
+    pub path: str = ""
+    pub contract: str = ""
+    /// The asset the archetype moves. A donation PoC needs to reach it directly.
+    pub asset: str = ""
+    /// Which modelled weaknesses to assume present. Leave both on to ask "is this reachable at
+    /// all"; switch one off to ask "does this mitigation actually close it".
+    pub bug_1: bool = true
+    pub bug_2: bool = true
+    pub check_1: bool = true
+    pub check_2: bool = true
+    pub params: SpecParams = SpecParams {}
+    pub bindings: Vec<Binding> = []
+    /// Extra import lines for the generated PoC, verbatim. Needed whenever the target's
+    /// constructor takes collaborators that have to be deployed alongside it.
+    pub imports: Vec<str> = []
+    /// Solidity statements injected into `setUp` before the target is deployed, verbatim. This is
+    /// the escape hatch for any constructor the generator cannot guess, which is most of them
+    /// outside a toy vault.
+    pub setup_extra: Vec<str> = []
+    /// The expression that produces the target address. Empty uses `deployCode` with the asset as
+    /// the only constructor argument, which only suits the simplest vaults.
+    pub deploy: str = ""
+}
+
+pub fn Spec.checks(s: Spec) -> u8 {
+    let bits = 0u8
+    if s.check_1 { bits = bits | INV_A }
+    if s.check_2 { bits = bits | INV_B }
+    bits
+}
+
+/// Looks up the real call bound to an archetype action, or `""` when the spec left it unbound.
+pub fn Spec.call_for(s: Spec, action: str) -> str {
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i].action == action { return s.bindings[i].call.clone() }
+    }
+    ""
+}
+
+/// Runs the archetype named by the spec.
+pub fn Spec.solve(s: Spec) -> Report {
+    let p = s.params.to_params()
+    let checks = s.checks()
+    if s.archetype == "amm" { return run_amm(p, s.bug_1, checks) }
+    if s.archetype == "margin" { return run_clob(p, s.bug_1, checks) }
+    run_vault(p, s.bug_1, s.bug_2, checks)
+}
+
+/// The archetypes a spec may name, with the weaknesses and invariants each one carries.
+pub fn archetype_help() -> str {
+    let out: str = ""
+    out.push("vault    ERC-4626 share ledger\n")
+    out.push("           bug_1  a deposit may mint zero shares instead of reverting\n")
+    out.push("           bug_2  no virtual share/asset offset guards the first deposit\n")
+    out.push("           check_1 no_honest_loss        depositor loses at most one rounding quantum\n")
+    out.push("           check_2 no_attacker_profit    attacker never ends above their opening balance\n")
+    out.push("           actions deposit, redeem, donate\n\n")
+    out.push("amm      constant-product pool\n")
+    out.push("           bug_1  the output quote rounds toward the trader, not the pool\n")
+    out.push("           check_1 k_monotonic           reserve product never falls below its start\n")
+    out.push("           check_2 reserves_nonzero      neither side of the pool can be emptied\n")
+    out.push("           actions swap\n\n")
+    out.push("margin   order book with a lagging mark\n")
+    out.push("           bug_1  the margin check reads the lagging mark while fills settle at the book\n")
+    out.push("           check_1 no_bad_debt           no liquidation settles below zero equity\n")
+    out.push("           check_2 no_unbacked_position  an open position is never worth less than nothing\n")
+    out.push("           actions open, fill, mark, liquidate\n")
+    move out
+}
+
+/// A spec skeleton for `archetype`, with every action listed and left unbound. An agent fills in
+/// the calls; nothing else has to be written by hand.
+pub fn scaffold(archetype: str, root: str, contract: str) -> Spec {
+    let s = Spec { archetype: archetype.clone(), root: root.clone(), contract: contract.clone() }
+    if archetype == "amm" {
+        s.bindings = [
+            Binding { action: "swap_forward", call: "" }
+            Binding { action: "swap_back", call: "" }
+            Binding { action: "reserves", call: "" }
+        ]
+    } else if archetype == "margin" {
+        s.bindings = [
+            Binding { action: "open", call: "" }
+            Binding { action: "fill", call: "" }
+            Binding { action: "mark", call: "" }
+            Binding { action: "liquidate", call: "" }
+            Binding { action: "equity", call: "" }
+        ]
+    } else {
+        s.bindings = [
+            Binding { action: "deposit", call: "" }
+            Binding { action: "redeem", call: "" }
+            Binding { action: "donate", call: "" }
+            Binding { action: "shares", call: "" }
+            Binding { action: "total_assets", call: "" }
+        ]
+    }
+    move s
+}
+
+/// The archetype's verdict, as a finding. A violation carries the whole attack; a proof carries
+/// the bound it holds inside, because a bounded proof that does not state its bound is a lie.
+pub fn Spec.finding(s: Spec, r: Report) -> Finding {
+    let where_ = if s.contract.len() > 0u64 { s.contract.clone() } else { s.archetype.clone() }
+    let steps: Vec<AttackStep> = []
+    for i in 0u64..r.steps.len() {
+        steps.push(AttackStep {
+            n: i, action: r.steps[i].act.text.clone(), broken: r.steps[i].broken.clone()
+            profit: r.steps[i].profit, state: r.steps[i].facts.clone()
+        })
+    }
+    let p = s.params.to_params()
+    Finding {
+        id: "breaker/${s.archetype}.${r.detail}"
+        tool: "breaker"
+        // A model finding nobody has adjudicated is a hypothesis about an archetype, not a fact
+        // about this contract: the search never read the contract's code, only the spec's
+        // binding of it. `verify_poc` is what promotes this to `confirmed` or drops it to
+        // `refuted`, and until it runs the finding says so in both fields.
+        severity: if r.verdict is Verdict.Violated { Severity.Medium.label() } else { Severity.Info.label() }
+        confidence: if r.verdict is Verdict.Violated { "unverified" } else { "medium" }
+        title: match r.verdict {
+            Verdict.Violated => "unverified: the ${s.archetype} model breaks ${r.detail} in ${r.steps.len() - 1u64} actions"
+            Verdict.Proved => "${r.detail} within the searched bound"
+            Verdict.BoundHit => "search hit its bound before closing the state space"
+            Verdict.Unknown => "nothing decided"
+        }
+        detail: r.detail.clone()
+        file: s.path.clone()
+        subject: move where_
+        attack: move steps
+        bound: r.bound_note(p)
+    }
+}

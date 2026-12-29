@@ -1,0 +1,100 @@
+namespace breaker
+
+/// Severity at or above which the process exits non-zero. Agents branch on the exit code before
+/// they parse anything, so the threshold is a flag rather than a constant.
+pub fn threshold(word: str) -> u8 {
+    if word == "critical" { return 0u8 }
+    if word == "high" { return 1u8 }
+    if word == "low" { return 3u8 }
+    if word == "info" || word == "any" { return 4u8 }
+    2u8
+}
+
+pub fn Scan.worst(r: Scan) -> u8 {
+    let worst = 9u8
+    for i in 0u64..r.findings.len() {
+        let rank = r.findings[i].level().rank()
+        if rank < worst { worst = rank }
+    }
+    worst
+}
+
+/// A human-readable scan. The attack trace is the part worth reading, so it is indented under its
+/// finding rather than pushed into a separate section.
+pub fn Scan.render(r: Scan) -> str {
+    let out: str = "\n  ${r.target}  (${r.chain})\n"
+    out.push("  ${r.findings.len()} findings — ")
+    out.push("${r.counts.critical} critical, ${r.counts.high} high, ${r.counts.medium} medium, ")
+    out.push("${r.counts.low} low, ${r.counts.info} info\n")
+    if r.tools_run.len() == 0u64 {
+        out.push("  NOTHING RAN — this is not a clean result. See the errors below.\n")
+    }
+    out.push("  ran: ${join(r.tools_run, ", ")}")
+    if r.tools_missing.len() > 0u64 { out.push("   not installed: ${join(r.tools_missing, ", ")}") }
+    out.push("\n")
+    for i in 0u64..r.errors.len() { out.push("  ! ${r.errors[i]}\n") }
+    out.push("\n")
+
+    for i in 0u64..r.findings.len() {
+        let f = r.findings[i]
+        out.push("  ${pad_right(f.severity, 9u64)}${f.title}\n")
+        out.push("           ${f.id}")
+        if f.file.len() > 0u64 { out.push("  ${f.file}:${f.line}") }
+        if f.subject.len() > 0u64 { out.push("  ${f.subject}") }
+        out.push("\n")
+        if f.bound.len() > 0u64 { out.push("           ${f.bound}\n") }
+        if f.attack.len() > 0u64 {
+            out.push("\n           attack sequence:\n")
+            for j in 0u64..f.attack.len() {
+                let s = f.attack[j]
+                out.push("             ${s.n}. ${s.action}")
+                if s.broken.len() > 0u64 { out.push("   <- breaks ${s.broken}") }
+                out.push("\n")
+                for k in 0u64..s.state.len() {
+                    out.push("                  ${pad_right(s.state[k].label, 22u64)}${s.state[k].value}\n")
+                }
+            }
+        }
+        out.push("\n")
+    }
+    move out
+}
+
+pub fn join(xs: Vec<str>, sep: str) -> str {
+    if xs.len() == 0u64 { return "none" }
+    let out: str = xs[0u64].clone()
+    for i in 1u64..xs.len() { out.push(sep); out.push(xs[i]) }
+    move out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n = s.len()
+    while out.len() < width && out.len() - n < width { out.push(" ") }
+    move out
+}
+
+/// Prints the scan and picks the exit code.
+pub fn report_out(r: Scan, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let json = false
+    let quiet = false
+    let limit = "medium"
+    for i in 0u64..args.len() {
+        if args[i] == "--json" { json = true }
+        if args[i] == "--quiet" { quiet = true }
+        if args[i] == "--fail-on" && i + 1u64 < args.len() { limit = args[i + 1u64].clone() }
+    }
+    let text = if json { std.json.encode<Scan>(r) } else { r.render() }
+    if !quiet {
+        // Same as `say`: a closed pipe is the caller's choice, and the exit code still speaks.
+        try {
+            std.sys.Stdio.write_out(text)?
+            if !text.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    // An analyser that never ran must never read as a clean bill of health, so this exits with
+    // the error code rather than 0. An agent branching on the exit code sees the difference
+    // before it parses anything.
+    if r.tools_run.len() == 0u64 { return EXIT_USAGE }
+    if r.worst() <= threshold(limit) { EXIT_FOUND } else { EXIT_CLEAN }
+}

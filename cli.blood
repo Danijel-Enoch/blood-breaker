@@ -1,0 +1,222 @@
+namespace breaker
+
+// Argument parsing is hand-rolled rather than derived: six subcommands and four flags is less
+// code than the attribute surface a derive would need, and it keeps the exit codes exact.
+
+pub const EXIT_CLEAN: u8 = 0u8
+pub const EXIT_FOUND: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+// A failed write to stdout means the reader went away — `breaker scan | head` is a normal thing
+// to type. There is nowhere left to report that to, and the exit code still carries the verdict.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn flag(args: Vec<str>, name: str) -> bool {
+    for i in 0u64..args.len() { if args[i] == name { return true } }
+    false
+}
+
+priv fn option(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == name && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+    }
+    fallback.clone()
+}
+
+/// Positional arguments, in order, skipping flags and their values.
+priv fn operands(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" || a == "--quiet" || a == "--no-slither" {
+            i = i + 1u64
+        } else if a.starts_with("--") {
+            i = i + 2u64
+        } else {
+            out.push(a.clone())
+            i = i + 1u64
+        }
+    }
+    move out
+}
+
+pub const USAGE: str = "breaker — find smart-contract vulnerabilities, then synthesise the attack
+
+usage: breaker <command> [options]
+
+  doctor                        report which external analysers are available
+  scan <path>                   run every available detector over a project
+  archetypes                    list the built-in protocol models
+  scaffold <archetype> <path>   write a model spec skeleton for an agent to fill in
+  check <spec.json>             model-check the spec and synthesise an attack sequence
+  poc <spec.json>               compile that attack into a runnable Foundry test
+  verify <spec.json>            write that test into the project, run forge, and report the verdict
+  audit <path> [spec.json]      scan and check together — the one-shot agent entry point
+
+options:
+  --json                        machine-readable output on stdout, nothing else
+  --root <dir>                  project root for scaffold (default: the path given)
+  --contract <name>             contract name for scaffold
+  -o <file>                     write output to a file instead of stdout
+  --fail-on <severity>          exit 1 at or above this severity (default: medium)
+
+exit: 0 nothing at or above --fail-on, 1 something found, 2 usage or tool error
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        if argv.len() == 0u64 { say(USAGE); return EXIT_USAGE }
+        let cmd = argv[0u64]
+        let rest: Vec<str> = []
+        for i in 1u64..argv.len() { rest.push(argv[i].clone()) }
+
+        if cmd == "doctor" { return cmd_doctor(rest) }
+        if cmd == "archetypes" { say(archetype_help()); return EXIT_CLEAN }
+        if cmd == "scaffold" { return cmd_scaffold(rest) }
+        if cmd == "scan" { return cmd_scan(rest) }
+        if cmd == "check" { return cmd_check(rest) }
+        if cmd == "poc" { return cmd_poc(rest) }
+        if cmd == "verify" { return cmd_verify(rest) }
+        if cmd == "audit" { return cmd_audit(rest) }
+        if cmd == "help" || cmd == "--help" || cmd == "-h" { say(USAGE); return EXIT_CLEAN }
+        std.sys.Stdio.eprintln("breaker: unknown command `$cmd`")
+        say(USAGE)
+        EXIT_USAGE
+    }
+}
+
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    // Only the tools BloodBreaker actually drives. Halmos and Anchor are deliberately absent:
+    // nothing here calls them yet, and listing them would imply coverage that does not exist.
+    let tools = ["slither", "forge", "solc"]
+    let out: str = ""
+    let missing = 0u64
+    for i in 0u64..tools.len() {
+        let ok = have(tools[i])
+        if !ok { missing = missing + 1u64 }
+        out.push(if ok { "  ok      " } else { "  missing " })
+        out.push("${tools[i]}\n")
+    }
+    out.push("\n  slither   EVM detectors behind `scan`\n")
+    out.push("  forge     runs the generated PoC, and decides `verify`\n")
+    out.push("  solc      used by slither and forge, not called directly\n")
+    out.push("\nThe model checker, the attack synthesiser and the Solana scanner are built in and\n")
+    out.push("need none of these. No Halmos or Anchor integration exists yet.\n")
+    say(out)
+    if missing > 0u64 { EXIT_FOUND } else { EXIT_CLEAN }
+}
+
+priv fn cmd_scaffold(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = operands(args)
+    if pos.len() == 0u64 {
+        std.sys.Stdio.eprintln("breaker scaffold: want an archetype (vault, amm or margin)")
+        return EXIT_USAGE
+    }
+    let archetype = pos[0u64]
+    if archetype != "vault" && archetype != "amm" && archetype != "margin" {
+        std.sys.Stdio.eprintln("breaker scaffold: unknown archetype `$archetype`")
+        return EXIT_USAGE
+    }
+    let path = if pos.len() > 1u64 { pos[1u64].clone() } else { "." }
+    let spec = scaffold(archetype, option(args, "--root", path), option(args, "--contract", ""))
+    emit(std.json.encode<Spec>(spec), option(args, "-o", ""))
+}
+
+priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let pos = operands(args)
+    let target = if pos.len() > 0u64 { pos[0u64].clone() } else { "." }
+    let r = scan_project(target, !flag(args, "--no-slither"))
+    report_out(r, args)
+}
+
+priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = operands(args)
+    if pos.len() == 0u64 {
+        std.sys.Stdio.eprintln("breaker check: want a spec file — make one with `breaker scaffold`")
+        return EXIT_USAGE
+    }
+    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let r = Scan { target: spec.root.clone(), chain: spec.chain.clone() }
+    r.tools_run.push("breaker")
+    r.findings.push(spec.finding(spec.solve()))
+    r.tally()
+    report_out(r, args)
+}
+
+priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let pos = operands(args)
+    let target = if pos.len() > 0u64 { pos[0u64].clone() } else { "." }
+    let r = scan_project(target, !flag(args, "--no-slither"))
+    if pos.len() > 1u64 {
+        let .Some(spec) = load_spec(pos[1u64]) else { return EXIT_USAGE }
+        r.tools_run.push("breaker")
+        r.findings.push(spec.finding(spec.solve()))
+    }
+    r.sort()
+    r.tally()
+    report_out(r, args)
+}
+
+priv fn cmd_poc(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = operands(args)
+    if pos.len() == 0u64 {
+        std.sys.Stdio.eprintln("breaker poc: want a spec file")
+        return EXIT_USAGE
+    }
+    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let report = spec.solve()
+    if !(report.verdict is Verdict.Violated) {
+        std.sys.Stdio.eprintln("breaker poc: no counterexample to compile — the model held inside its bound")
+        return EXIT_CLEAN
+    }
+    emit(poc_solidity(spec, report), option(args, "-o", ""))
+}
+
+priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let pos = operands(args)
+    if pos.len() == 0u64 {
+        std.sys.Stdio.eprintln("breaker verify: want a spec file")
+        return EXIT_USAGE
+    }
+    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let r = Scan { target: spec.root.clone(), chain: spec.chain.clone() }
+    r.tools_run.push("breaker")
+    if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
+    r.findings.push(verify_poc(spec, spec.solve()))
+    r.tally()
+    report_out(r, args)
+}
+
+priv fn load_spec(path: str) -> Option<Spec> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = read_file(path) else {
+        std.sys.Stdio.eprintln("breaker: cannot read spec `$path`")
+        return .None
+    }
+    let .Ok(spec) = try std.json.decode<Spec>(text) else {
+        std.sys.Stdio.eprintln("breaker: `$path` is not a valid model spec")
+        return .None
+    }
+    .Some(move spec)
+}
+
+priv fn emit(text: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if out_path.len() == 0u64 {
+        say(text)
+        if !text.ends_with("\n") { say("\n") }
+        return EXIT_CLEAN
+    }
+    try {
+        std.sys.write_text(out_path, text)?
+        std.sys.Stdio.eprintln("breaker: wrote $out_path")
+        EXIT_CLEAN
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("breaker: cannot write $out_path")
+            EXIT_USAGE
+        }
+    }
+}

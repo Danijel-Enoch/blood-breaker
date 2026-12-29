@@ -1,0 +1,265 @@
+namespace breaker
+
+// There is no Rust parser available here, so the Solana side is deliberately lexical: it reads
+// `#[derive(Accounts)]` blocks and instruction bodies as text and looks for the account-validation
+// mistakes that cause most Solana losses. That is a real limitation and the findings say so —
+// everything here is reported at medium confidence or below, because a token scan cannot tell a
+// missing check from one performed three functions away.
+
+priv const SKIP_DIRS: [str; 6] = ["target", "node_modules", ".git", "dist", ".anchor", "test-ledger"]
+
+priv fn skippable(name: str) -> bool {
+    for i in 0u64..SKIP_DIRS.len() { if name == SKIP_DIRS[i] { return true } }
+    name.starts_with(".")
+}
+
+/// Every file under `dir` whose name ends in `ext`, to a bounded depth so a symlink loop or a
+/// vendored dependency tree cannot turn a scan into a hang.
+pub fn walk(dir: str, ext: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth == 0u64 || out.len() > 2_000u64 { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let path = std.path.join(dir, e.name)
+        if e.kind is std.sys.FileKind.Dir {
+            if !skippable(e.name) { walk(path, ext, depth - 1u64, mut out) }
+        } else if e.name.ends_with(ext) {
+            out.push(move path)
+        }
+    }
+}
+
+/// The 1-based line a byte offset falls on.
+priv fn line_at(text: str, offset: u64) -> u64 {
+    let n = 1u64
+    for i in 0u64..offset { if text.byte(i) == 10u8 { n = n + 1u64 } }
+    n
+}
+
+/// The `{ .. }` block that opens after `from`, brace-matched. Returns an empty string when the
+/// braces do not balance inside the file, which is the honest answer for a lexical reader.
+priv fn block_after(text: str, from: u64) -> str {
+    let open = text.find_from("{", from) ?? text.len()
+    if open >= text.len() { return "" }
+    let depth = 0u64
+    let i = open
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 123u8 { depth = depth + 1u64 }
+        if c == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return text[open..(i + 1u64)].clone() }
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn note(mut r: Scan, id: str, sev: Severity, conf: str, title: str, detail: str, file: str, line: u64, subject: str) {
+    r.findings.push(Finding {
+        id: "solana/$id", tool: "solana", severity: sev.label(), confidence: conf.clone()
+        title: title.clone(), detail: detail.clone(), file: file.clone(), line: line, subject: subject.clone()
+    })
+}
+
+/// The name on an `#[derive(Accounts)]` struct, for the finding's subject.
+priv fn struct_name_after(text: str, from: u64) -> str {
+    let kw = text.find_from("struct ", from) ?? text.len()
+    if kw >= text.len() { return "" }
+    let start = kw + 7u64
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        let word = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !word { break }
+        i = i + 1u64
+    }
+    text[start..i].clone()
+}
+
+/// Account-validation checks over one `#[derive(Accounts)]` context.
+priv fn check_accounts_block(mut r: Scan, file: str, text: str, at: u64) {
+    let name = struct_name_after(text, at)
+    let body = block_after(text, at)
+    if body.len() == 0u64 { return }
+    let line = line_at(text, at)
+
+    // Anchor only enforces a signature when a field is typed `Signer` or constrained `signer`.
+    if !body.contains("Signer<") && !body.contains("signer") {
+        note(mut r, "missing-signer", .High, "medium"
+            "`$name` authorises nothing: no account in it is a Signer"
+            "An `#[derive(Accounts)]` context with no `Signer<'info>` field and no `signer` constraint lets any caller supply any account. If this instruction moves funds or changes authority, it is callable by anyone."
+            file, line, name)
+    }
+
+    // `has_one` is what ties a stored authority to the signer that turned up.
+    if body.contains("authority") && !body.contains("has_one") && !body.contains("constraint") {
+        note(mut r, "missing-has-one", .High, "low"
+            "`$name` names an authority but never ties it to the account it guards"
+            "The context mentions an authority without a `has_one = authority` or an explicit `constraint`, so the authority passed in is not checked against the one stored on the account."
+            file, line, name)
+    }
+
+    // An unchecked account is exactly the escape hatch Anchor asks you to justify in writing.
+    if (body.contains("UncheckedAccount<") || body.contains("AccountInfo<")) && !body.contains("CHECK") {
+        note(mut r, "unchecked-account", .Medium, "high"
+            "`$name` holds a raw account with no `/// CHECK:` justification"
+            "`UncheckedAccount` and `AccountInfo` skip Anchor's owner and discriminator checks. Anchor requires a `/// CHECK:` comment saying why that is safe; without one, nothing validates what was passed."
+            file, line, name)
+    }
+
+    // A PDA derived without a bump is not pinned to the canonical address.
+    if body.contains("seeds") && !body.contains("bump") {
+        note(mut r, "pda-without-bump", .Medium, "medium"
+            "`$name` derives a PDA from seeds with no `bump`"
+            "Without `bump`, the address is not pinned to the canonical bump, so an attacker may be able to supply a different valid PDA for the same seeds."
+            file, line, name)
+    }
+
+    // `close` hands the rent to someone; it should not be the account being closed.
+    if body.contains("close =") && !body.contains("has_one") && !body.contains("constraint") {
+        note(mut r, "close-unconstrained", .Medium, "low"
+            "`$name` closes an account without constraining who receives the rent"
+            "A `close =` target that is not tied back to a verified authority lets a caller redirect the reclaimed lamports."
+            file, line, name)
+    }
+}
+
+/// The identifier a `let NAME = ...` binds, or `""`.
+priv fn let_name(line: str) -> str {
+    if !line.starts_with("let ") { return "" }
+    let rest = line[4u64..line.len()]
+    let eq = rest.find(" =") ?? rest.len()
+    let name = rest[0u64..eq].trim()
+    if name.contains("(") || name.contains(" ") { return "" }
+    name.clone()
+}
+
+/// The `owner.field` on the left of an assignment that is not a `let`, i.e. a write to persisted
+/// account state.
+priv fn stored_target(line: str) -> str {
+    if line.starts_with("let ") || line.starts_with("//") { return "" }
+    let eq = line.find(" = ") ?? line.len()
+    if eq >= line.len() { return "" }
+    let lhs = line[0u64..eq].trim()
+    if !lhs.contains(".") || lhs.contains("(") || lhs.contains("!") { return "" }
+    lhs.clone()
+}
+
+priv fn reads_balance(line: str) -> bool {
+    line.contains("reload_amount(") || line.contains(".amount") || line.contains("token::accessor::amount")
+}
+
+priv fn holds(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+/// A live token-account balance strict-compared against a value held in account state across
+/// transactions. Anyone may credit a token account whose address is derivable — an associated
+/// token account always is — so an equality like this is a free, permanent denial of service.
+///
+/// A before/after pair compared inside one transaction is deliberately not flagged: a donation
+/// cannot land mid-transaction, which is what makes that pattern safe and this one not.
+priv fn check_balance_equality(mut r: Scan, file: str, text: str) {
+    let lines = text.lines()
+    let stored: Vec<str> = []
+    let balances: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let l = lines[i].trim()
+        let name = let_name(l)
+        if name.len() > 0u64 && reads_balance(l) { balances.push(move name) }
+        let tgt = stored_target(l)
+        if tgt.len() > 0u64 { stored.push(move tgt) }
+    }
+
+    for i in 0u64..lines.len() {
+        let l = lines[i].trim()
+        if !l.contains("require!(") || !l.contains("==") { continue }
+        let live = reads_balance(l)
+        if !live {
+            for b in 0u64..balances.len() { if l.contains(balances[b]) { live = true } }
+        }
+        if !live { continue }
+        let persisted = ""
+        for sdx in 0u64..stored.len() {
+            if stored[sdx].len() > 0u64 && l.contains(stored[sdx]) { persisted = stored[sdx].clone() }
+        }
+        if persisted.len() == 0u64 { continue }
+        note(mut r, "balance-equality-griefable", .Medium, "medium"
+            "a token balance is strict-compared against stored state, so a 1-unit donation wedges it"
+            "This requires a live token-account balance to equal `$persisted`, a value written in an earlier transaction. Token accounts at derivable addresses — associated token accounts always are — can be credited by anyone for the price of one raw unit, after which this equality can never hold again and whatever it guards is permanently stuck. Compare a delta computed inside one transaction, or require `>=` and sweep the surplus."
+            file, (i + 1u64), "")
+    }
+}
+
+/// Whether anything in the crate types a program account, which is how Anchor validates a CPI
+/// callee. This is deliberately crate-wide: the `#[derive(Accounts)]` struct that declares
+/// `Interface<'info, TokenInterface>` routinely lives in a different file from the `invoke_signed`
+/// that uses it, and judging the call site alone reports every well-written program as broken.
+priv fn validates_programs(text: str) -> bool {
+    text.contains("Program<") || text.contains("Interface<") || text.contains("program_id")
+}
+
+/// The one check that spans files rather than one accounts context.
+priv fn check_cpi(mut r: Scan, file: str, text: str, crate_validates: bool) {
+    if crate_validates { return }
+    if !text.contains("invoke(") && !text.contains("invoke_signed(") { return }
+    note(mut r, "unverified-cpi", .High, "low"
+        "cross-program invocation without checking the callee"
+        "The program performs a CPI, and nothing in the crate types a program account or compares a program id. A caller who substitutes their own program takes over the call."
+        file, 1u64, "")
+}
+
+/// Scans an Anchor or plain Solana program directory.
+pub fn solana_scan(root: str, mut r: Scan) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let programs = std.path.join(root, "programs")
+    if exists(std.path.join(programs, "")) || dir_ok(programs) {
+        walk(programs, ".rs", 8u64, mut files)
+    }
+    if files.len() == 0u64 { walk(root, ".rs", 8u64, mut files) }
+    if files.len() == 0u64 {
+        r.errors.push("no Rust sources found under `$root`")
+        return
+    }
+    r.tools_run.push("breaker-solana")
+
+    // One pass to learn what the crate as a whole validates, before judging any single file.
+    let crate_validates = false
+    let bodies: Vec<str> = []
+    for i in 0u64..files.len() {
+        let .Some(text) = read_file(files[i]) else { bodies.push(""); continue }
+        if validates_programs(text) { crate_validates = true }
+        bodies.push(move text)
+    }
+
+    for i in 0u64..files.len() {
+        let text = bodies[i]
+        if text.len() == 0u64 { continue }
+        let rel = relative_to(root, files[i])
+        let at = 0u64
+        while at < text.len() {
+            let found = text.find_from("#[derive(Accounts)]", at) ?? text.len()
+            if found >= text.len() { break }
+            check_accounts_block(mut r, rel, text, found)
+            at = found + 19u64
+        }
+        check_cpi(mut r, rel, text, crate_validates)
+        check_balance_equality(mut r, rel, text)
+    }
+}
+
+priv fn dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn relative_to(root: str, path: str) -> str {
+    if root.len() > 0u64 && path.starts_with(root) {
+        let cut = root.len()
+        let rest = path[cut..path.len()]
+        if rest.starts_with("/") { return rest[1u64..rest.len()].clone() }
+        return rest.clone()
+    }
+    path.clone()
+}

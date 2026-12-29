@@ -1,0 +1,22 @@
+namespace breaker
+
+priv fn vault_proof(zero: bool, no_virt: bool, checks: u8) -> verify.Proof<VaultAct> {
+    let p = Params {}
+    verify.spec<Vault, VaultState, VaultAct>(Vault {
+        p: p, zero_share_mint: zero, no_virtual_offset: no_virt, checks: checks
+    })
+        .try_explore(.{ name: "vault", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "virtual offset plus a zero-share revert protects the honest depositor" {
+    vault_proof(false, false, VAULT_LOSS | VAULT_PROFIT).assert_proved()
+}
+
+test "minting zero shares against a donated balance robs the depositor" {
+    vault_proof(true, true, VAULT_LOSS).assert_violated()
+}
+
+test "the same path pays the attacker" {
+    vault_proof(true, true, VAULT_PROFIT).assert_violated()
+}

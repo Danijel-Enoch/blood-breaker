@@ -1,0 +1,165 @@
+namespace breaker
+
+/// Turns one `verify.Proof` into the flat `Report` the UI panel renders. The counterexample is
+/// replayed through the model's own `step`, so the balances on screen are the balances the
+/// checker saw, not a second implementation of the maths.
+priv fn verdict_of<A>(proof: verify.Proof<A>) -> Verdict {
+    match proof {
+        verify.Proof.Proved { stats } => Verdict.Proved
+        verify.Proof.Violated { id, detail, witness, secondary } => Verdict.Violated
+        verify.Proof.Bounded { states, edges, depth, reason } => Verdict.BoundHit
+        _ => Verdict.Unknown
+    }
+}
+
+priv fn detail_of<A>(proof: verify.Proof<A>) -> str {
+    match proof {
+        verify.Proof.Proved { stats } => "every invariant held on every reachable state"
+        verify.Proof.Violated { id, detail, witness, secondary } => id.op.clone()
+        verify.Proof.Bounded { states, edges, depth, reason } => "coverage incomplete at the bound"
+        verify.Proof.Sampled { accepted, rejected, masked } => "sampled only"
+        verify.Proof.Unknown { reason, detail } => detail.clone()
+    }
+}
+
+priv fn counts_of<A>(proof: verify.Proof<A>, space_states: u64, space_edges: u64) -> (u64, u64, u32) {
+    match proof {
+        verify.Proof.Proved { stats } => match stats {
+            verify.ProofStats.Graph { states, edges, depth, folded, sccs, fair } => (states, edges, depth)
+            _ => (space_states, space_edges, 0u32)
+        }
+        verify.Proof.Bounded { states, edges, depth, reason } => (states, edges, depth)
+        _ => (space_states, space_edges, 0u32)
+    }
+}
+
+/// The action list of a safety counterexample, or empty for any other verdict.
+priv fn trace_of<A: std.Clone>(move proof: verify.Proof<A>) -> Vec<A> {
+    match move proof {
+        verify.Proof.Violated { id, detail, witness, secondary } => match move witness {
+            verify.Witness.Trace { steps, root } => move steps
+            verify.Witness.Edge { steps, stutters, root } => move steps
+            _ => []
+        }
+        _ => []
+    }
+}
+
+// --- AMM -------------------------------------------------------------------------------
+
+pub fn run_amm(p: Params, round_up: bool, checks: u8) -> Report {
+    let m = Amm { p: p, round_up: round_up, checks: checks }
+    let sp = verify.spec<Amm, AmmState, AmmAct>(Amm { p: p, round_up: round_up, checks: checks })
+    let got = sp.try_explore(.{
+        name: "amm", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<AmmState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: amm_facts(s, p), broken: "", profit: amm_profit(s, p)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: amm_act(acts[i])
+            facts: amm_facts(s, p)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: amm_profit(s, p)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}
+
+// --- Vault -----------------------------------------------------------------------------
+
+pub fn run_vault(p: Params, zero_share_mint: bool, no_virtual_offset: bool, checks: u8) -> Report {
+    let m = Vault { p: p, zero_share_mint: zero_share_mint, no_virtual_offset: no_virtual_offset, checks: checks }
+    let sp = verify.spec<Vault, VaultState, VaultAct>(Vault {
+        p: p, zero_share_mint: zero_share_mint, no_virtual_offset: no_virtual_offset, checks: checks
+    })
+    let got = sp.try_explore(.{
+        name: "vault", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<VaultState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: vault_facts(m, s), broken: "", profit: vault_profit(m, s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: vault_act(acts[i])
+            facts: vault_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: vault_profit(m, s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}
+
+// --- CLOB ------------------------------------------------------------------------------
+
+pub fn run_clob(p: Params, stale_margin: bool, checks: u8) -> Report {
+    let m = Clob { p: p, stale_margin: stale_margin, checks: checks }
+    let sp = verify.spec<Clob, ClobState, ClobAct>(Clob { p: p, stale_margin: stale_margin, checks: checks })
+    let got = sp.try_explore(.{
+        name: "clob", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<ClobState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: clob_facts(m, s), broken: "", profit: clob_profit(s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: clob_act(acts[i])
+            facts: clob_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: clob_profit(s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}

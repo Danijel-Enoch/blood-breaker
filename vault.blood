@@ -1,0 +1,197 @@
+namespace breaker
+
+/// An ERC-4626-style share ledger. `assets` is what the vault holds, `supply` the shares
+/// outstanding; a donation moves assets in without minting, which is the whole attack.
+@derive(Copy, Eq, Hash, Show)
+pub struct VaultState {
+    pub assets: u64
+    pub supply: u64
+    pub sh_atk: u64
+    pub sh_vic: u64
+    pub w_atk: u64
+    pub w_vic: u64
+    /// The honest depositor acts once in each direction. Repeated deposit/redeem cycling is not
+    /// the threat being modelled, and every correct 4626 vault redistributes a rounding residue
+    /// to the remaining holders on each redeem, so unbounded cycling leaks by design and would
+    /// drown the share-price attack in noise. The attacker keeps every action, unrestricted.
+    pub vic_in: bool
+    pub vic_out: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum VaultAct {
+    Deposit { who: u8, amount: u64 }
+    /// Redeems the caller's whole share balance.
+    Redeem { who: u8 }
+    /// A bare transfer into the vault: assets up, no shares minted.
+    Donate { amount: u64 }
+}
+
+pub const ATK: u8 = 0
+pub const VIC: u8 = 1
+
+/// Two independent bug toggles, both of them real 4626 mitigations when switched off:
+/// `zero_share_mint` allows a deposit that mints nothing, and `no_virtual_offset` removes the
+/// virtual share/asset pair that keeps the first depositor from owning the price.
+pub struct Vault {
+    pub p: Params
+    pub zero_share_mint: bool
+    pub no_virtual_offset: bool
+    pub checks: u8
+}
+
+/// `no_honest_loss`: the honest depositor can always redeem what they put in.
+pub const VAULT_LOSS: u8 = INV_A
+/// `no_attacker_profit`: the attacker cannot end up ahead of their opening balance.
+pub const VAULT_PROFIT: u8 = INV_B
+
+pub fn Vault.virt(m: Vault) -> u64 { if m.no_virtual_offset { 0u64 } else { 1u64 } }
+
+/// Shares minted for `amount` assets, rounded down as every 4626 implementation does.
+pub fn vault_to_shares(m: Vault, s: VaultState, amount: u64) -> u64 {
+    let v = m.virt()
+    if s.supply == 0u64 && v == 0u64 { return amount }
+    amount * (s.supply + v) / (s.assets + v)
+}
+
+/// Assets released for `shares`, rounded down.
+pub fn vault_to_assets(m: Vault, s: VaultState, shares: u64) -> u64 {
+    let v = m.virt()
+    if s.supply + v == 0u64 { return 0u64 }
+    shares * (s.assets + v) / (s.supply + v)
+}
+
+priv fn wallet_of(s: VaultState, who: u8) -> u64 { if who == ATK { s.w_atk } else { s.w_vic } }
+priv fn shares_of(s: VaultState, who: u8) -> u64 { if who == ATK { s.sh_atk } else { s.sh_vic } }
+
+impl verify.Model<VaultState, VaultAct> for Vault {
+    fn init(m: Vault, mut out: Vec<VaultState>) {
+        out.push(VaultState {
+            assets: 0u64, supply: 0u64, sh_atk: 0u64, sh_vic: 0u64
+            w_atk: m.p.attacker_funds, w_vic: m.p.victim_funds
+            vic_in: false, vic_out: false
+        })
+    }
+
+    fn actions(m: Vault, s: VaultState, mut out: Vec<VaultAct>) {
+        for n in 1u64..(m.p.trade_cap + 1u64) {
+            if n <= s.w_atk {
+                out.push(VaultAct.Deposit { who: ATK, amount: n })
+                out.push(VaultAct.Donate { amount: n })
+            }
+            if n <= s.w_vic && !s.vic_in { out.push(VaultAct.Deposit { who: VIC, amount: n }) }
+        }
+        if s.sh_atk > 0u64 { out.push(VaultAct.Redeem { who: ATK }) }
+        if s.sh_vic > 0u64 && !s.vic_out { out.push(VaultAct.Redeem { who: VIC }) }
+    }
+
+    fn step(m: Vault, s: VaultState, a: VaultAct) -> Option<VaultState> {
+        match a {
+            VaultAct.Deposit { who, amount } => {
+                if amount == 0u64 || amount > wallet_of(s, who) { return .None }
+                if who == VIC && s.vic_in { return .None }
+                let minted = vault_to_shares(m, s, amount)
+                // The mitigation: a deposit that would mint nothing reverts instead.
+                if minted == 0u64 && !m.zero_share_mint { return .None }
+                let next = VaultState { assets: s.assets + amount, supply: s.supply + minted, ..s }
+                if who == ATK {
+                    .Some(VaultState { sh_atk: next.sh_atk + minted, w_atk: next.w_atk - amount, ..next })
+                } else {
+                    .Some(VaultState {
+                        sh_vic: next.sh_vic + minted, w_vic: next.w_vic - amount, vic_in: true, ..next
+                    })
+                }
+            }
+            VaultAct.Redeem { who } => {
+                let shares = shares_of(s, who)
+                if shares == 0u64 { return .None }
+                if who == VIC && s.vic_out { return .None }
+                let paid = vault_to_assets(m, s, shares)
+                if paid > s.assets { return .None }
+                let next = VaultState { assets: s.assets - paid, supply: s.supply - shares, ..s }
+                if who == ATK {
+                    .Some(VaultState { sh_atk: 0u64, w_atk: next.w_atk + paid, ..next })
+                } else {
+                    .Some(VaultState { sh_vic: 0u64, w_vic: next.w_vic + paid, vic_out: true, ..next })
+                }
+            }
+            VaultAct.Donate { amount } => {
+                if amount == 0u64 || amount > s.w_atk { return .None }
+                .Some(VaultState { assets: s.assets + amount, w_atk: s.w_atk - amount, ..s })
+            }
+        }
+    }
+
+    fn check(m: Vault, s: VaultState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, VAULT_LOSS) {
+            // The depositor crosses at most two rounding-down conversions (one in, one out), so
+            // `dust` is the whole allowance. A share-price attack costs them their deposit, not a
+            // quantum, so the gap between the two is wide and the verdict is never a coin flip.
+            if vault_victim_loss(m, s) > m.p.dust.to_i64() {
+                broken.push(verify.FailureId.invariant("no_honest_loss", .Custom("depositor_lost_assets")))
+            }
+        }
+        if has(m.checks, VAULT_PROFIT) {
+            let worth = s.w_atk + vault_to_assets(m, s, s.sh_atk)
+            if worth > m.p.attacker_funds + m.p.dust {
+                broken.push(verify.FailureId.invariant("no_attacker_profit", .Custom("attacker_extracted_value")))
+            }
+        }
+    }
+}
+
+/// Assets sitting in the vault that no outstanding share can redeem: pure rounding residue.
+pub fn vault_stranded(m: Vault, s: VaultState) -> i64 {
+    let claimable = vault_to_assets(m, s, s.sh_atk).to_i64() + vault_to_assets(m, s, s.sh_vic).to_i64()
+    s.assets.to_i64() - claimable
+}
+
+/// What the honest depositor is down against their opening balance, redeeming at today's price.
+pub fn vault_victim_loss(m: Vault, s: VaultState) -> i64 {
+    m.p.victim_funds.to_i64() - (s.w_vic + vault_to_assets(m, s, s.sh_vic)).to_i64()
+}
+
+impl verify.Named<VaultAct> for Vault {
+    fn action_name(m: Vault, a: VaultAct) -> str {
+        match a {
+            VaultAct.Deposit { who, amount } => "deposit"
+            VaultAct.Redeem { who } => "redeem"
+            VaultAct.Donate { amount } => "donate"
+        }
+    }
+}
+
+pub fn who_text(who: u8) -> str { if who == ATK { "attacker" } else { "depositor" } }
+
+pub fn vault_act(a: VaultAct) -> ActDesc {
+    match a {
+        VaultAct.Deposit { who, amount } => ActDesc {
+            kind: "deposit", actor: who_text(who), amount: amount
+            text: "${who_text(who)} deposits $amount"
+        }
+        VaultAct.Redeem { who } => ActDesc {
+            kind: "redeem", actor: who_text(who), amount: 0u64
+            text: "${who_text(who)} redeems every share"
+        }
+        VaultAct.Donate { amount } => ActDesc {
+            kind: "donate", actor: "attacker", amount: amount
+            text: "attacker donates $amount straight to the vault"
+        }
+    }
+}
+
+pub fn vault_facts(m: Vault, s: VaultState) -> Vec<Fact> {
+    [
+        fact("vault assets", s.assets)
+        fact("shares out", s.supply)
+        fact("attacker shares", s.sh_atk)
+        fact("depositor shares", s.sh_vic)
+        fact("depositor redeemable", s.w_vic + vault_to_assets(m, s, s.sh_vic))
+        fact_i("depositor loss", vault_victim_loss(m, s))
+        fact_i("stranded as dust", vault_stranded(m, s))
+    ]
+}
+
+pub fn vault_profit(m: Vault, s: VaultState) -> i64 {
+    (s.w_atk + vault_to_assets(m, s, s.sh_atk)).to_i64() - m.p.attacker_funds.to_i64()
+}

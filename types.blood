@@ -1,0 +1,152 @@
+namespace breaker
+
+/// Which DeFi state machine is loaded. The three presets share one parameter block; each
+/// preset reads only the fields its own transitions use.
+@derive(Copy, Eq, Show)
+pub enum Preset { Amm, Vault, Clob }
+
+pub fn Preset.title(p: Preset) -> str {
+    match p {
+        Preset.Amm => "Constant-Product AMM"
+        Preset.Vault => "ERC-4626 Vault"
+        Preset.Clob => "Order Book / Margin"
+    }
+}
+
+pub fn Preset.index(p: Preset) -> u64 {
+    match p { Preset.Amm => 0u64, Preset.Vault => 1u64, Preset.Clob => 2u64 }
+}
+
+pub fn Preset.from_index(ix: u64) -> Preset {
+    match ix { 0u64 => Preset.Amm, 1u64 => Preset.Vault, _ => Preset.Clob }
+}
+
+/// Quantised parameters. Model checking explodes over arbitrary `u256` balances, so every
+/// quantity here is a small bucket count and every preset caps its own action set.
+@derive(Copy, Eq, Hash, Show)
+pub struct Params {
+    /// AMM: starting reserve on both sides. Vault: unused. CLOB: unused.
+    pub reserve: u64 = 5
+    /// AMM swap fee in basis points.
+    pub fee_bps: u64 = 0
+    /// Largest single action size, in buckets.
+    pub trade_cap: u64 = 3
+    /// Attacker's starting balance.
+    pub attacker_funds: u64 = 4
+    /// Honest depositor's starting balance.
+    pub victim_funds: u64 = 3
+    /// CLOB: fills the margin engine's reference price may lag behind the book.
+    pub oracle_lag: u64 = 3
+    /// CLOB: maximum notional per unit of posted collateral.
+    pub leverage: u64 = 5
+    /// CLOB: maintenance margin in basis points.
+    pub mm_bps: u64 = 1_000
+    /// CLOB: posted collateral, and how far the book may travel from its start.
+    pub collateral: u64 = 4
+    pub price_band: u64 = 3
+    /// Assets a rounding-down conversion may strand, in buckets. One bucket is the rounding
+    /// quantum at this scale, so the share invariants tolerate exactly that and no more:
+    /// anything larger is value moving between actors, not arithmetic.
+    pub dust: u64 = 1
+    /// Search bound. `Proved` always means "proved up to these two numbers".
+    /// 18 is one past the deepest of the three honest models (the margin book closes at 17), so
+    /// every patched preset reports a real proof rather than a bound.
+    pub max_depth: u64 = 18
+    pub max_states: u64 = 60_000
+}
+
+pub const PRICE_START: u64 = 10
+
+/// Invariant selector bits. The UI toggles these, so a viewer can watch one invariant hold
+/// while another breaks on the same model.
+pub const INV_A: u8 = 1
+pub const INV_B: u8 = 2
+
+pub fn has(bits: u8, bit: u8) -> bool { bits & bit != 0u8 }
+
+/// One labelled number in a replayed state.
+@derive(std.Json)
+pub struct Fact {
+    pub label: str
+    pub value: str
+}
+
+pub fn fact(label: str, value: u64) -> Fact {
+    Fact { label: label.clone(), value: "$value" }
+}
+
+pub fn fact_i(label: str, value: i64) -> Fact {
+    Fact { label: label.clone(), value: "$value" }
+}
+
+/// One action, described structurally as well as in prose. The prose is for a human reading the
+/// trace; the structure is what the PoC generator compiles into a real call against a real
+/// contract, so an attack the checker found can be replayed by `forge` and either confirmed or
+/// refuted on the actual code.
+@derive(std.Json)
+pub struct ActDesc {
+    /// `deposit`, `redeem`, `donate`, `swap`, `open`, `fill`, `mark` or `liquidate`.
+    pub kind: str
+    /// `attacker`, `depositor` or `market`.
+    pub actor: str
+    pub amount: u64 = 0
+    /// For a swap, whether it runs the first token into the second.
+    pub forward: bool = true
+    pub text: str
+}
+
+/// One step of a replayed counterexample.
+pub struct ReplayStep {
+    pub act: ActDesc
+    pub facts: Vec<Fact>
+    /// Non-empty once this step is the one that broke an invariant.
+    pub broken: str
+    /// Attacker profit in buckets, measured against their opening balance.
+    pub profit: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Proved, Violated, BoundHit, Unknown }
+
+pub fn Verdict.label(v: Verdict) -> str {
+    match v {
+        Verdict.Proved => "PROVED"
+        Verdict.Violated => "VIOLATED"
+        Verdict.BoundHit => "BOUND HIT"
+        Verdict.Unknown => "UNKNOWN"
+    }
+}
+
+/// What one exploration decided, flattened for the UI so the three presets share one panel.
+pub struct Report {
+    pub verdict: Verdict = Verdict.Unknown
+    /// Which invariant broke, or why nothing was decided.
+    pub detail: str = ""
+    pub states: u64 = 0
+    pub edges: u64 = 0
+    pub depth: u32 = 0
+    /// The counterexample, replayed deterministically: step 0 is the initial state.
+    pub steps: Vec<ReplayStep> = []
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1u64 { "$n $word" } else { "$n ${word}s" } }
+
+/// The bound disclosure printed next to every verdict. "No counterexample" is only ever a
+/// statement about this box, never about the protocol.
+pub fn Report.bound_note(r: Report, p: Params) -> str {
+    let d = p.max_depth
+    let s = p.max_states
+    match r.verdict {
+        Verdict.Proved => "No counterexample exists within ${plural(d, "action")} and ${plural(r.states, "reachable state")}. Outside that bound this proves nothing."
+        Verdict.Violated => "Shortest counterexample: ${plural(r.steps.len() - 1, "action")}, found after ${plural(r.states, "state")}."
+        Verdict.BoundHit => "Search stopped at the bound (${plural(d, "action")} / ${plural(s, "state")}) with coverage incomplete. Neither proved nor broken."
+        Verdict.Unknown => "Nothing decided."
+    }
+}
+
+/// Bug-toggle bits. Which bug each bit names depends on the archetype.
+pub const BUG_1: u8 = 1
+pub const BUG_2: u8 = 2
+/// Every bug on, and every invariant checked.
+pub const BUGS_ON: u8 = 3
+pub const CHECKS_ALL: u8 = 3

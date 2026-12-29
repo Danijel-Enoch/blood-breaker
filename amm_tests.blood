@@ -1,0 +1,20 @@
+namespace breaker
+
+priv fn amm_proof(round_up: bool, checks: u8) -> verify.Proof<AmmAct> {
+    let p = Params {}
+    verify.spec<Amm, AmmState, AmmAct>(Amm { p: p, round_up: round_up, checks: checks })
+        .try_explore(.{ name: "amm", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "honest quote keeps k monotonic and the pool unbreakable" {
+    amm_proof(false, AMM_K | AMM_DRAIN).assert_proved()
+}
+
+test "rounding the quote up breaks k on the first swap" {
+    amm_proof(true, AMM_K).assert_violated()
+}
+
+test "rounding the quote up drains a reserve outright" {
+    amm_proof(true, AMM_DRAIN).assert_violated()
+}

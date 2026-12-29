@@ -1,0 +1,54 @@
+namespace breaker
+
+/// Which toolchain a directory belongs to, decided by the manifest that is actually there rather
+/// than by a flag the caller has to remember.
+pub fn detect_chain(root: str) -> str needs { std.sys.Fs } {
+    if exists(std.path.join(root, "Anchor.toml")) { return "solana" }
+    if exists(std.path.join(root, "foundry.toml")) { return "evm" }
+    if exists(std.path.join(root, "hardhat.config.js")) { return "evm" }
+    if exists(std.path.join(root, "hardhat.config.ts")) { return "evm" }
+    if exists(std.path.join(root, "Cargo.toml")) { return "solana" }
+    "evm"
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// `Fs.read_text` fails two different ways (missing, and not UTF-8) and every caller here treats
+/// both the same: the file is not readable, carry on with the rest.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    move got
+}
+
+/// Runs every detector that applies to the project. Nothing here analyses anything itself: this
+/// is the dispatcher, and each adapter records whether it actually ran so a quiet result can
+/// never be read as a clean one.
+pub fn scan_project(root: str, use_slither: bool) -> Scan
+    needs { std.sys.Fs, std.sys.Process }
+{
+    // As a global command this is reached with a mistyped path more often than anything else,
+    // and "slither could not run" is a confusing way to say "that directory is not there".
+    if !dir_exists(root) {
+        let r = Scan { target: root.clone(), chain: "unknown" }
+        r.errors.push("no such directory: `$root`")
+        return move r
+    }
+    let chain = detect_chain(root)
+    let r = Scan { target: root.clone(), chain: chain.clone() }
+    if chain == "solana" {
+        solana_scan(root, mut r)
+    } else if use_slither {
+        slither_scan(root, mut r)
+    } else {
+        r.tools_missing.push("slither (disabled with --no-slither)")
+    }
+    r.sort()
+    r.tally()
+    move r
+}

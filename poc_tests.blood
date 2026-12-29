@@ -1,0 +1,70 @@
+namespace breaker
+
+priv fn vault_spec(contract: str) -> Spec {
+    Spec {
+        archetype: "vault", chain: "evm", root: "fixtures/evm"
+        path: "src/$contract.sol", contract: contract.clone()
+        bindings: [
+            Binding { action: "deposit", call: "deposit(uint256)" }
+            Binding { action: "redeem", call: "redeem(uint256)" }
+            Binding { action: "shares", call: "shares(address)" }
+        ]
+    }
+}
+
+test "a spec round-trips through json so an agent can edit it as a file" {
+    let s = scaffold("vault", "fixtures/evm", "Vault")
+    let back = std.json.decode<Spec>(std.json.encode<Spec>(s))?
+    assert back.archetype == "vault"
+    assert back.contract == "Vault"
+    assert back.bindings.len() == s.bindings.len()
+}
+
+test "the generated poc replays exactly the sequence the model found" {
+    let s = vault_spec("Vault")
+    let r = s.solve()
+    assert r.verdict is Verdict.Violated
+    let src = poc_solidity(s, r)
+    // Every modelled action reaches the test as a real call.
+    assert src.contains("target.deposit(1)")
+    assert src.contains("asset.transfer(address(target), 2)")
+    assert src.contains("assertLt(depositorAfter")
+    // And the assertion tolerates the rounding quantum, so it cannot pass on dust alone.
+    assert src.contains("depositorBefore - 1")
+}
+
+test "poc suites are named after their target so two can sit in one project" {
+    assert poc_suite(vault_spec("Vault")) == "Breaker_Vault"
+    assert poc_suite(vault_spec("VaultFixed")) == "Breaker_VaultFixed"
+    assert poc_suite(vault_spec("Vault")) != poc_suite(vault_spec("VaultFixed"))
+}
+
+test "a signature binds by name at the call site" {
+    assert call_name("deposit(uint256)") == "deposit"
+    assert call_name("totalAssets()") == "totalAssets"
+    assert call_name("deposit") == "deposit"
+}
+
+test "the archetypes that need a venue emit a checklist, never a test that asserts on its own mock" {
+    let s = Spec { archetype: "margin", root: "fixtures/evm", contract: "Perp" }
+    let r = s.solve()
+    assert r.verdict is Verdict.Violated
+    let src = poc_solidity(s, r)
+    assert !src.contains("contract Breaker_Perp is Test")
+    assert src.contains("No test is generated for this archetype")
+}
+
+test "severity words from every tool fold onto one scale" {
+    assert Severity.of("High").rank() == Severity.High.rank()
+    assert Severity.of("medium").rank() == Severity.Medium.rank()
+    assert Severity.of("Informational").rank() == Severity.Info.rank()
+    assert Severity.of("").rank() == Severity.Info.rank()
+}
+
+test "the exit threshold brackets what an agent should act on" {
+    let r = Scan { target: ".", chain: "evm" }
+    r.findings.push(Finding { id: "x", tool: "t", severity: Severity.Low.label(), title: "t" })
+    assert r.worst() == Severity.Low.rank()
+    assert r.worst() > threshold("medium")
+    assert r.worst() <= threshold("low")
+}

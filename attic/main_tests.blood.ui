@@ -1,0 +1,55 @@
+namespace breaker
+
+/// A headless render is the only check that every key path and style in `draw` is well formed.
+priv fn assert_renders(s: State) {
+    let w = ui.Scene.open<Msg>(64, 1000.0, 720.0)
+    let sh = ui.FakeShell {}
+    assert w.step_with(s, mut sh, ui.OutlineText {}, draw) is .Rebuild { .. }
+}
+
+test "every preset draws headless, broken and patched" {
+    for ix in 0u64..3u64 {
+        let broken = State { preset: Preset.from_index(ix) }
+        broken.solve()
+        assert_renders(broken)
+
+        let patched = State { preset: Preset.from_index(ix), bugs: 0u8 }
+        patched.solve()
+        assert_renders(patched)
+    }
+}
+
+test "the empty replay path draws when nothing breaks" {
+    let s = State { bugs: 0u8 }
+    s.solve()
+    assert s.report.steps.len() == 0u64
+    assert_renders(s)
+}
+
+test "switching a bug off flips the verdict and clears the trace" {
+    let s = fresh()
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.report.verdict is Verdict.Violated
+    assert s.report.steps.len() > 1u64
+    on(mut s, .FlipBug { bit: BUG_1 }, mut cmds)
+    assert s.report.verdict is Verdict.Proved
+    assert s.report.steps.len() == 0u64
+}
+
+test "the cursor never leaves the trace" {
+    let s = fresh()
+    let cmds = ui.Cmds.new<Msg>()
+    let last = s.report.steps.len() - 1u64
+    assert s.cursor == last
+    on(mut s, .Next, mut cmds)
+    assert s.cursor == last
+    for _ in 0u64..32u64 { on(mut s, .Back, mut cmds) }
+    assert s.cursor == 0u64
+}
+
+test "narrowing the bound turns a proof into a disclosed bound, not a proof" {
+    let s = State { preset: Preset.Clob, bugs: 0u8 }
+    s.params.max_depth = 16u64
+    s.solve()
+    assert s.report.verdict is Verdict.BoundHit
+}

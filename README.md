@@ -1,0 +1,256 @@
+# BloodBreaker
+
+**Finds the attack, then proves it on your contract.**
+
+A smart-contract vulnerability CLI, written in [Blood](https://blood-lang.org). It runs the
+detectors you already have, and then does the thing they do not: lifts a protocol into a bounded
+state machine, searches it for a **multi-transaction attack sequence**, compiles that sequence
+into a Foundry test, and runs it against the real contract so `forge` — not the model — decides
+whether the finding is real.
+
+> Pre-alpha, on a pre-1.0 toolchain. It finds real bugs and refutes its own false ones, but it is
+> not a replacement for an audit.
+
+## Why this exists
+
+Slither finds patterns in one function. Halmos proves assertions about one call. Neither answers
+*"is there a sequence of transactions that takes money out of here"* — and that is where protocol
+bugs live.
+
+Here is the project's own fixture, a vault with a planted share-inflation bug. Slither finds
+seven issues on it. **None of them is the bug:**
+
+```
+$ breaker scan fixtures/evm
+  7 findings — 0 critical, 2 high, 3 medium, 1 low, 1 info
+  high     ... ignores return value by asset.transfer(...)     slither/unchecked-transfer
+  high     ... ignores return value by asset.transferFrom(...) slither/unchecked-transfer
+  medium   ... uses a dangerous strict equality                slither/incorrect-equality
+  medium   Reentrancy in Vault.deposit(uint256)                slither/reentrancy-no-eth
+  ...
+```
+
+All true, all beside the point. Now the model layer:
+
+```
+$ breaker verify fixtures/evm/vault.model.json
+  critical CONFIRMED on-chain: no_honest_loss broken in 3 actions
+           breaker/vault.no_honest_loss  src/Vault.sol  Vault
+           Shortest counterexample: 3 actions, found after 101 states.
+
+           attack sequence:
+             1. attacker deposits 1
+                  vault assets 1   shares out 1   depositor redeemable 3
+             2. attacker donates 2 straight to the vault
+                  vault assets 3   shares out 1   depositor redeemable 3
+             3. depositor deposits 2   <- breaks no_honest_loss
+                  vault assets 5   shares out 1   depositor redeemable 1
+                  depositor loss 2   stranded as dust 0
+```
+
+`CONFIRMED on-chain` is not the model's opinion. BloodBreaker wrote
+`fixtures/evm/test/Breaker_Vault.t.sol`, ran `forge test`, and the attack reproduced.
+
+**And it refutes itself.** The same command against the patched contract, which adds a virtual
+share offset and reverts on a zero-share mint:
+
+```
+$ breaker verify fixtures/evm/vaultfixed.model.json
+  info     refuted on the real contract: no_honest_loss broken in 3 actions
+           The model found this sequence, but replaying it against the real contract did not
+           reproduce the loss, so it is a modelling artefact rather than a bug.
+```
+
+A tool that only ever agrees with its own model launders a guess into a finding. This one does
+not, and the test suite enforces that.
+
+## Install
+
+Needs the [Blood toolchain](https://blood-lang.org) to build. Nothing else is required at build
+time; the analysers below are looked up on `PATH` when you run it.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+./tools/install.sh          # builds, then installs to ~/.local/bin/breaker
+breaker doctor
+```
+
+`PREFIX=/opt/homebrew ./tools/install.sh` installs system-wide instead. The script warns if the
+target directory is not on your `PATH`.
+
+The binary is self-contained — it links only `libSystem`, takes every path as an argument, and
+needs neither the Blood toolchain nor this repository at run time, so it works from any
+directory once installed.
+
+To build without installing: `blood build -o breaker`.
+
+| Tool | Used for | Without it |
+| --- | --- | --- |
+| `slither` | EVM static detectors | `scan` reports it missing and finds nothing on EVM |
+| `forge` | running the generated PoC | `verify` writes the PoC but cannot decide |
+| — | model checking, attack synthesis, Solana scanning | built in, always available |
+
+Halmos is **not** wired in. It is a good fit for the per-function half of this problem and an
+adapter would slot beside `slither.blood`, but none exists yet and `doctor` does not pretend
+otherwise.
+
+## Commands
+
+```
+breaker doctor                        which external analysers are available
+breaker scan <path>                   every applicable detector over a project
+breaker archetypes                    the built-in protocol models
+breaker scaffold <archetype> <path>   a model spec skeleton to fill in
+breaker check <spec.json>             model-check and synthesise the attack
+breaker poc <spec.json>               compile that attack into a Foundry test
+breaker verify <spec.json>            write the test, run forge, report the verdict
+breaker audit <path> [spec.json]      scan and check together
+```
+
+Flags: `--json`, `--quiet`, `--fail-on <severity>` (default `medium`), `-o <file>`,
+`--root`, `--contract`, `--no-slither`.
+
+Exit codes: **0** nothing at or above `--fail-on`, **1** something found, **2** usage or tool error.
+
+## The three archetypes
+
+A spec binds one built-in protocol model to one real contract. The archetype carries the
+semantics and the invariants; you say which real function plays each role.
+
+| Archetype | Models | Invariants |
+| --- | --- | --- |
+| `vault` | ERC-4626 share ledger — deposit, redeem, donate | `no_honest_loss`, `no_attacker_profit` |
+| `amm` | constant-product pool — swap | `k_monotonic`, `reserves_nonzero` |
+| `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position` |
+
+Each carries switchable weaknesses. Leave them on to ask *is this reachable at all*; switch one
+off to ask *does my mitigation actually close it*. `breaker archetypes` prints the full list.
+
+## Solana
+
+Anchor projects are detected from `Anchor.toml` and scanned for the account-validation mistakes
+behind most Solana losses: missing `Signer`, an authority never tied by `has_one`, raw
+`AccountInfo` with no `/// CHECK:` justification, PDA seeds without a `bump`, unconstrained
+`close =`, and CPI without verifying the callee.
+
+```
+$ breaker scan fixtures/solana
+  high     `Withdraw` authorises nothing: no account in it is a Signer    solana/missing-signer
+  high     `Withdraw` names an authority but never ties it to the account solana/missing-has-one
+  medium   `Withdraw` derives a PDA from seeds with no `bump`             solana/pda-without-bump
+  medium   `Withdraw` holds a raw account with no `/// CHECK:`            solana/unchecked-account
+```
+
+**This half is lexical, and says so.** There is no Rust parser available, so the scanner reads
+`#[derive(Accounts)]` blocks as text. It cannot tell a missing check from one performed three
+functions away, which is why nothing here is reported above medium confidence. It does not flag
+the two correctly-written contexts in the fixture, and a test holds it to that.
+
+## For agents
+
+Everything is JSON-first and the exit code is meaningful before anything is parsed.
+
+```sh
+breaker audit ./ model.json --json --fail-on high
+```
+
+```jsonc
+{
+  "target": "...", "chain": "evm",
+  "tools_run": ["slither", "breaker"],     // what actually ran …
+  "tools_missing": [],                     // … so "clean" is never confused with "never looked"
+  "counts":   { "critical": 1, "high": 2, ... },
+  "findings": [{
+    "id": "breaker/vault.no_honest_loss",  // stable: group and suppress without parsing prose
+    "tool": "breaker",
+    "severity": "critical",
+    "confidence": "confirmed",             // confirmed | refuted | inconclusive | unverified | high | medium | low
+    "attack": [ { "n": 1, "action": "attacker deposits 1", "state": [...] } ],
+    "bound": "Shortest counterexample: 3 actions, found after 101 states."
+  }]
+}
+```
+
+The loop an agent should run:
+
+1. `breaker scan <path> --json` — cheap, no spec needed.
+2. `breaker scaffold vault <path> --contract X` — a skeleton with every action listed.
+3. Fill in `bindings` from the ABI. Nothing else has to be written by hand.
+4. `breaker verify spec.json --json` — `confidence: "confirmed"` means `forge` reproduced it on
+   the real contract. Only those are worth reporting to a human.
+
+A model finding is only ever one of three things, and the tool never blurs them:
+
+| | meaning |
+| --- | --- |
+| `medium` / `unverified` | the archetype breaks, but nothing read your contract. A hypothesis. |
+| `critical` / `confirmed` | `forge` replayed the sequence on your contract and it reproduced. |
+| `info` / `refuted` | the sequence ran in full and its assertion failed. Not a bug here. |
+| `medium` / `inconclusive` | the PoC compiled but reverted before its assertion. Nothing was learned — usually the target needs setup the harness does not do. |
+| `medium` / `low` | the PoC did not compile. Nothing was learned. |
+
+Only `confirmed` is a fact. The last three are all *"ask again properly"*, and the tool keeps them
+distinct because collapsing them into "refuted" is the easiest way for a scanner to lie. Non-confirmed
+PoCs are deleted rather than left failing in your test suite.
+
+`breaker check` can only ever produce the first. Only `breaker verify` adjudicates.
+
+See `AGENTS.md` for the full protocol.
+
+## The bound, stated honestly
+
+Model checking a bounded state space proves something about a box. BloodBreaker always prints
+the size of that box next to the verdict, and uses three words rather than two:
+
+- `VIOLATED` — a counterexample exists, with the shortest one attached.
+- `PROVED` — no counterexample within *N* actions over *M* reachable states. Outside that bound
+  it proves nothing.
+- `BOUND HIT` — the search stopped before closing the space. Neither proved nor broken, and it is
+  reported as its own verdict rather than quietly rounded down to "clean".
+
+The models are quantised on purpose: two or three actors, capped balances, small discrete
+amounts. That is what makes exhaustive search finish in milliseconds, and it is also why a clean
+result is evidence rather than a guarantee.
+
+## What it does not do
+
+- **No automatic lifting.** A contract is bound to one of three hand-written archetypes by a spec
+  you (or an agent) fill in. Deriving a sound state machine from arbitrary Solidity is a research
+  problem, not a flag.
+- **The generated harness only deploys.** It does not register, prime, or configure the target.
+  Anything needing more than a constructor reaches `inconclusive`, and you finish the `setUp`
+  yourself via `imports`, `setup_extra` and `deploy` in the spec, or with `breaker poc -o`.
+- **No Halmos or Anchor integration**, despite both being useful here.
+- **No PoC for the `margin` archetype.** Reproducing it needs a live order book and a mark
+  oracle; a generated harness standing those up would be asserting against its own mock, so it
+  emits the sequence as a checklist instead. In practice that means a `margin` finding can never
+  get past `unverified` — treat it as a lead to chase by hand, never as a result.
+- **The Solana half is lexical**, not dataflow. See above.
+- **Nothing reads deployed bytecode.** Source and build artefacts only.
+
+## Layout
+
+```
+cli.blood        subcommands, flags, exit codes
+scan.blood       chain detection and detector dispatch
+slither.blood    Slither's JSON, normalised
+solana.blood     Anchor IDL and Rust source detectors
+spec.blood       the model spec: archetype bound to a real contract
+engine.blood     bounded exploration and deterministic replay
+amm/vault/clob   the three protocol archetypes and their invariants
+poc.blood        attack -> Foundry test, and the forge verdict
+finding.blood    the one schema every adapter lands in
+report.blood     text and JSON rendering
+attic/           the interactive pkg/ui front end, parked (see attic/README.md)
+```
+
+## Tests
+
+```sh
+blood test
+```
+
+23 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+`PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
+pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
+the patched one**.

@@ -1,0 +1,19 @@
+namespace breaker
+
+test "the slither adapter normalises a real scan of the fixture" {
+    provide { std.sys.Host } {
+        let r = Scan { target: "fixtures/evm", chain: "evm" }
+        slither_scan("fixtures/evm", mut r)
+        r.sort()
+        r.tally()
+        let out: str = "\nran=${r.tools_run.len()} missing=${r.tools_missing.len()} errors=${r.errors.len()}\n"
+        for i in 0u64..r.errors.len() { out.push("  err: ${r.errors[i]}\n") }
+        for i in 0u64..r.findings.len() {
+            let f = r.findings[i]
+            out.push("  ${f.severity} ${f.id} ${f.file}:${f.line} ${f.subject}\n")
+        }
+        out.push("counts c=${r.counts.critical} h=${r.counts.high} m=${r.counts.medium} l=${r.counts.low} i=${r.counts.info}\n")
+        let _ = dbg(out)
+        assert r.findings.len() > 0u64
+    }
+}

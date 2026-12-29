@@ -1,0 +1,106 @@
+namespace breaker
+
+priv fn scan_fixture() -> Scan needs { std.sys.Fs } {
+    let r = Scan { target: "fixtures/solana", chain: "solana" }
+    solana_scan("fixtures/solana", mut r)
+    r.sort()
+    r.tally()
+    move r
+}
+
+priv fn has_id(r: Scan, id: str) -> bool {
+    for i in 0u64..r.findings.len() { if r.findings[i].id == id { return true } }
+    false
+}
+
+priv fn subjects_for(r: Scan, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..r.findings.len() {
+        if r.findings[i].id == id { out.push(r.findings[i].subject.clone()) }
+    }
+    move out
+}
+
+test "the solana scanner finds every bug planted in the fixture" {
+    provide { std.sys.Host } {
+        let r = scan_fixture()
+        assert r.tools_run.len() == 1u64
+        assert has_id(r, "solana/missing-signer")
+        assert has_id(r, "solana/missing-has-one")
+        assert has_id(r, "solana/unchecked-account")
+        assert has_id(r, "solana/pda-without-bump")
+    }
+}
+
+test "it does not flag the two contexts that are written correctly" {
+    provide { std.sys.Host } {
+        let r = scan_fixture()
+        // `Initialize` has a Signer; `Settle` has a Signer and a `/// CHECK:` justification.
+        let flagged = subjects_for(r, "solana/missing-signer")
+        for i in 0u64..flagged.len() {
+            assert flagged[i] != "Initialize"
+            assert flagged[i] != "Settle"
+        }
+        let unchecked = subjects_for(r, "solana/unchecked-account")
+        for i in 0u64..unchecked.len() { assert unchecked[i] != "Settle" }
+    }
+}
+
+test "a directory with no rust in it says so rather than reporting clean" {
+    provide { std.sys.Host } {
+        let r = Scan { target: "fixtures/evm", chain: "solana" }
+        solana_scan("fixtures/evm", mut r)
+        assert r.tools_run.len() == 0u64
+        assert r.errors.len() == 1u64
+    }
+}
+
+test "chain detection reads the manifest that is actually there" {
+    provide { std.sys.Host } {
+        assert detect_chain("fixtures/solana") == "solana"
+        assert detect_chain("fixtures/evm") == "evm"
+    }
+}
+
+// Ground truth: `audits/ovelo` ships a human audit report whose M-1 is a 1-unit donation to a
+// plan's staging ATA that permanently bricks the plan. BloodBreaker missed it entirely on the
+// first run, which is what prompted the detector below. These assertions pin the result to the
+// two lines the report names, and — just as important — to nothing else, because the same crate
+// compares balances before and after inside a single transaction and that pattern is safe.
+priv const OVELO: str = "/Users/user/git-workspace/audits/ovelo/packages/contracts"
+
+test "the donation-griefable equality detector rediscovers the audited M-1" {
+    provide { std.sys.Host } {
+        if !exists("$OVELO/Anchor.toml") { return }
+        let r = Scan { target: OVELO, chain: "solana" }
+        solana_scan(OVELO, mut r)
+
+        let hits: Vec<str> = []
+        for i in 0u64..r.findings.len() {
+            if r.findings[i].id == "solana/balance-equality-griefable" {
+                hits.push("${r.findings[i].file}:${r.findings[i].line}")
+            }
+        }
+        assert hits.len() == 2u64
+        assert holds_line(hits, "programs/ovelo_guard/src/instructions/execute/common.rs:68")
+        assert holds_line(hits, "programs/ovelo_guard/src/instructions/execute/devnet_mock.rs:73")
+    }
+}
+
+priv fn holds_line(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+test "a before/after balance pair inside one transaction is not flagged" {
+    provide { std.sys.Host } {
+        if !exists("$OVELO/Anchor.toml") { return }
+        let r = Scan { target: OVELO, chain: "solana" }
+        solana_scan(OVELO, mut r)
+        // `verify_swap` compares a balance delta within one transaction, where a donation cannot
+        // land. Flagging it would make the detector useless on any well-written program.
+        for i in 0u64..r.findings.len() {
+            assert !r.findings[i].file.ends_with("swap_math.rs")
+        }
+    }
+}

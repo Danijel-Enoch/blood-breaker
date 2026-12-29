@@ -1,0 +1,47 @@
+namespace breaker
+
+test "a scan where no analyser ran is an error, never a clean bill of health" {
+    provide { std.sys.Host } {
+        // An unbuilt Hardhat project: slither cannot compile it, so nothing analyses anything.
+        let r = scan_project("/nonexistent-project-path", true)
+        assert r.tools_run.len() == 0u64
+        assert r.findings.len() == 0u64
+        // Zero findings, but the exit code must say "error", not "clean".
+        assert report_out(r, ["--quiet"]) == EXIT_USAGE
+    }
+}
+
+test "a scan that ran and found nothing is clean" {
+    provide { std.sys.Host } {
+        let r = Scan { target: ".", chain: "evm" }
+        r.tools_run.push("slither")
+        r.tally()
+        assert report_out(r, ["--quiet"]) == EXIT_CLEAN
+    }
+}
+
+test "a real solana program that validates its CPI callee is not flagged for it" {
+    provide { std.sys.Host } {
+        // The accounts struct that types the program lives in a different file from the
+        // `invoke_signed` that uses it, which is why this check is crate-wide.
+        let r = scan_fixture_at("fixtures/solana")
+        for i in 0u64..r.findings.len() {
+            assert r.findings[i].id != "solana/unverified-cpi"
+        }
+    }
+}
+
+pub fn scan_fixture_at(path: str) -> Scan needs { std.sys.Fs } {
+    let r = Scan { target: path.clone(), chain: "solana" }
+    solana_scan(path, mut r)
+    r.tally()
+    move r
+}
+
+test "an unadjudicated model finding never claims more than unverified" {
+    let s = Spec { archetype: "margin", root: ".", contract: "SomeMarket" }
+    let f = s.finding(s.solve())
+    assert f.confidence == "unverified"
+    assert f.severity == Severity.Medium.label()
+    assert f.title.starts_with("unverified:")
+}

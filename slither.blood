@@ -1,0 +1,150 @@
+namespace breaker
+
+/// The subset of Slither's `--json -` output BloodBreaker reads. Slither emits a great deal more
+/// per finding; decoding only these fields keeps the adapter stable across Slither releases.
+@derive(std.Json)
+priv struct SlParent {
+    name: str = ""
+}
+
+@derive(std.Json)
+priv struct SlSpecific {
+    parent: SlParent = SlParent {}
+}
+
+@derive(std.Json)
+priv struct SlMapping {
+    filename_relative: str = ""
+    lines: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct SlElement {
+    name: str = ""
+    source_mapping: SlMapping = SlMapping {}
+    type_specific_fields: SlSpecific = SlSpecific {}
+}
+
+@derive(std.Json)
+priv struct SlDetector {
+    check: str = ""
+    impact: str = ""
+    confidence: str = ""
+    description: str = ""
+    elements: Vec<SlElement> = []
+}
+
+@derive(std.Json)
+priv struct SlResults {
+    detectors: Vec<SlDetector> = []
+}
+
+@derive(std.Json)
+priv struct SlRoot {
+    success: bool = false
+    results: SlResults = SlResults {}
+}
+
+/// Slither exits non-zero whenever it found anything, so the exit code says nothing about whether
+/// the run worked; `success` in the payload does.
+pub fn slither_scan(target: str, mut r: Scan) needs { std.sys.Process } {
+    if !have("slither") {
+        r.tools_missing.push("slither")
+        return
+    }
+    let got = run("slither", [".", "--json", "-"], target)
+    if got.out.len() == 0u64 {
+        // Slither can exit silently on both streams, which tells the caller nothing. Everything
+        // it knows comes through crytic-compile, so ask that directly for the real reason rather
+        // than guessing at "you forgot to build" — which is wrong whenever the project is built
+        // and the artifact format is simply newer than the installed crytic-compile.
+        r.errors.push("slither analysed nothing. ${compile_diagnosis(target, got)}")
+        return
+    }
+    let .Ok(root) = try std.json.decode<SlRoot>(got.out) else {
+        r.errors.push("slither output did not parse as the expected JSON shape")
+        return
+    }
+    if !root.success {
+        r.errors.push("slither reported a failed analysis: ${first_line(got.err)}")
+        return
+    }
+    r.tools_run.push("slither")
+    for i in 0u64..root.results.detectors.len() {
+        let d = root.results.detectors[i]
+        let file = ""
+        let line = 0u64
+        let subject = ""
+        if d.elements.len() > 0u64 {
+            let e = d.elements[0u64]
+            file = e.source_mapping.filename_relative.clone()
+            if e.source_mapping.lines.len() > 0u64 { line = e.source_mapping.lines[0u64] }
+            let parent = e.type_specific_fields.parent.name
+            subject = if parent.len() > 0u64 { "$parent.${e.name}" } else { e.name.clone() }
+        }
+        r.findings.push(Finding {
+            id: "slither/${d.check}"
+            tool: "slither"
+            severity: Severity.of(d.impact).label()
+            confidence: lower(d.confidence.trim())
+            title: first_line(d.description)
+            detail: d.description.trim().clone()
+            file: move file
+            line: line
+            subject: move subject
+        })
+    }
+}
+
+/// Why the project would not load, in the caller's words rather than ours.
+pub fn compile_diagnosis(target: str, got: Run) -> str needs { std.sys.Process } {
+    if got.err.len() > 0u64 { return "${first_line(got.err)}" }
+    if !have("crytic-compile") {
+        return "It gave no diagnostic on either stream. Install `crytic-compile` to get one, and check the project builds."
+    }
+    let cc = run("crytic-compile", [".", "--export-format", "standard"], target)
+    if cc.ok { return "crytic-compile loads the project, so this looks like a Slither fault rather than a build one." }
+    let why = last_error_line(cc.err)
+    if why.contains("KeyError") || why.contains("evm") {
+        return "crytic-compile cannot read this project's build artifacts ($why). That is an upstream version mismatch, not an unbuilt project: the installed crytic-compile is older than the format your compiler emits. Upgrade it, or pin the compiler that matches."
+    }
+    if why.contains("Invalid compilation") || why.contains("not a directory") {
+        return "The project is not built ($why). Run `forge build`, or `npx hardhat compile` for a Hardhat project, then scan again."
+    }
+    "crytic-compile refused the project: $why"
+}
+
+/// A Python traceback puts the useful line last, not first.
+pub fn last_error_line(text: str) -> str {
+    let lines = text.trim().lines()
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let l = lines[i].trim()
+        if l.len() > 0u64 && !l.starts_with("~") && !l.starts_with("^") { return l.clone() }
+    }
+    "no diagnostic"
+}
+
+/// Slither capitalises its impact and confidence words; the wire format does not.
+pub fn lower(s: str) -> str {
+    let out: str = ""
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 65u8 && c <= 90u8 { ascii_one(c + 32u8) } else { ascii_one(c) })
+    }
+    move out
+}
+
+priv fn ascii_one(c: u8) -> str {
+    let b: Vec<u8> = [c]
+    std.text.from_utf8_lossy(b)
+}
+
+/// Slither descriptions are multi-line with the offending source quoted; the first line is the
+/// claim and the rest is evidence.
+pub fn first_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.len() == 0u64 { return "" }
+    lines[0u64].trim().clone()
+}

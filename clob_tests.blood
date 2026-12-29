@@ -1,0 +1,29 @@
+namespace breaker
+
+priv fn clob_proof_at(stale: bool, checks: u8, depth: u64) -> verify.Proof<ClobAct> {
+    let p = Params { max_depth: depth }
+    verify.spec<Clob, ClobState, ClobAct>(Clob { p: p, stale_margin: stale, checks: checks })
+        .try_explore(.{ name: "clob", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+priv fn clob_proof(stale: bool, checks: u8) -> verify.Proof<ClobAct> {
+    clob_proof_at(stale, checks, Params {}.max_depth)
+}
+
+test "marking against the book liquidates in time" {
+    clob_proof(false, CLOB_DEBT | CLOB_BACKED).assert_proved()
+}
+
+test "one action short of closing the space, the same model only reports a bound" {
+    // The disclosure the UI has to make: short of exhausting the space, silence is not a proof.
+    assert clob_proof_at(false, CLOB_DEBT | CLOB_BACKED, 16u64) is verify.Proof.Bounded { .. }
+}
+
+test "a mark that lags the book socialises bad debt" {
+    clob_proof(true, CLOB_DEBT).assert_violated()
+}
+
+test "the lag leaves the position unbacked before any liquidation" {
+    clob_proof(true, CLOB_BACKED).assert_violated()
+}

@@ -1,0 +1,125 @@
+namespace breaker
+
+/// One normalised result, whatever produced it. Every adapter lands here, so an agent reads one
+/// schema whether the finding came from Slither, Halmos, the Solana scanner, or the model checker.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity { Critical, High, Medium, Low, Info }
+
+pub fn Severity.rank(s: Severity) -> u8 {
+    match s {
+        Severity.Critical => 0u8
+        Severity.High => 1u8
+        Severity.Medium => 2u8
+        Severity.Low => 3u8
+        Severity.Info => 4u8
+    }
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        Severity.Critical => "critical"
+        Severity.High => "high"
+        Severity.Medium => "medium"
+        Severity.Low => "low"
+        Severity.Info => "info"
+    }
+}
+
+/// Slither's `impact` strings and the words the other tools use, folded onto one scale.
+pub fn Severity.of(word: str) -> Severity {
+    let w = word.trim()
+    if w == "Critical" || w == "critical" { return Severity.Critical }
+    if w == "High" || w == "high" { return Severity.High }
+    if w == "Medium" || w == "medium" { return Severity.Medium }
+    if w == "Low" || w == "low" { return Severity.Low }
+    Severity.Info
+}
+
+/// One step of a synthesised attack. Present only on model-checker findings: this is the part no
+/// pattern detector produces.
+@derive(std.Json)
+pub struct AttackStep {
+    pub n: u64
+    pub action: str
+    pub broken: str = ""
+    pub profit: i64 = 0
+    pub state: Vec<Fact> = []
+}
+
+@derive(std.Json)
+pub struct Finding {
+    /// Stable identifier, `tool/rule`, so an agent can suppress or group without parsing prose.
+    pub id: str
+    pub tool: str
+    /// Lowercase on the wire — `critical`, `high`, `medium`, `low`, `info` — so an agent reads
+    /// one casing across every field. `Finding.level` turns it back into the enum for logic.
+    pub severity: str
+    pub confidence: str = "medium"
+    pub title: str
+    pub detail: str = ""
+    pub file: str = ""
+    pub line: u64 = 0
+    /// `Contract.function` when the tool reports one.
+    pub subject: str = ""
+    /// The multi-transaction sequence that reaches the violation, shortest first.
+    pub attack: Vec<AttackStep> = []
+    /// What the search covered, so a clean result is never mistaken for a proof.
+    pub bound: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct Counts {
+    pub critical: u64 = 0
+    pub high: u64 = 0
+    pub medium: u64 = 0
+    pub low: u64 = 0
+    pub info: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Scan {
+    pub target: str
+    pub chain: str
+    /// Which analysers actually ran. An agent must be able to tell "clean" from "never looked".
+    pub tools_run: Vec<str> = []
+    pub tools_missing: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub counts: Counts = Counts {}
+    pub findings: Vec<Finding> = []
+}
+
+/// The typed severity behind the wire string.
+pub fn Finding.level(f: Finding) -> Severity { Severity.of(f.severity) }
+
+pub fn Scan.tally(mut r: Scan) {
+    let c = Counts {}
+    for i in 0u64..r.findings.len() {
+        match r.findings[i].level() {
+            Severity.Critical => c.critical = c.critical + 1u64
+            Severity.High => c.high = c.high + 1u64
+            Severity.Medium => c.medium = c.medium + 1u64
+            Severity.Low => c.low = c.low + 1u64
+            Severity.Info => c.info = c.info + 1u64
+        }
+    }
+    r.counts = c
+}
+
+/// Most severe first, then by tool and rule so repeated runs print in the same order.
+pub fn Scan.sort(mut r: Scan) {
+    let n = r.findings.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && before(r.findings[j], r.findings[j - 1u64]) {
+            let tmp = std.mem.replace(mut r.findings[j], Finding { id: "", tool: "", severity: "info", title: "" })
+            r.findings[j] = std.mem.replace(mut r.findings[j - 1u64], move tmp)
+            j = j - 1u64
+        }
+    }
+}
+
+priv fn before(a: Finding, b: Finding) -> bool {
+    if a.level().rank() != b.level().rank() { return a.level().rank() < b.level().rank() }
+    if a.tool != b.tool { return a.tool < b.tool }
+    a.id < b.id
+}
