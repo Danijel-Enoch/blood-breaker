@@ -263,3 +263,123 @@ pub fn run_clob_order(p: Params, stale_margin: bool) -> Report {
     let m = Clob { p: p, stale_margin: stale_margin, checks: 0u8 }
     order_report(order_scan<Clob, ClobState, ClobAct>(m, p.max_states, p.max_depth), CLOB_ORDER)
 }
+
+
+// --- the flash-loan game ----------------------------------------------------------------
+//
+// The third game, and the one that is not about a protocol type at all. A flash loan removes the
+// two things that normally keep an attacker honest: they need no capital, and nobody else gets a
+// transaction in edgewise. So the question is not "can a well-funded adversary extract value over
+// time" but "is there a self-contained sequence, with no victim and no waiting, that ends ahead".
+//
+// That is a strictly harder thing for a protocol to survive and a strictly easier thing to check,
+// because the search space is only the attacker's own moves — and it is the shape behind most of
+// the large losses in this corpus.
+
+pub struct FlashEdge {
+    pub found: bool = false
+    /// What the attacker walks away with, above what they started the transaction holding.
+    pub profit: i64 = 0
+    pub path: Vec<ActDesc> = []
+    pub after: Vec<Fact> = []
+    pub states: u64 = 0
+}
+
+/// Searches the attacker's own moves, and only those, for a sequence that ends ahead.
+///
+/// `max_depth` is the length of one transaction's worth of calls, not of a campaign: a flash loan
+/// has to be repaid in the same transaction, so a sequence that needs somebody else to act — or
+/// needs a block to pass — is a different finding and this scan must not report it.
+pub fn flash_scan<M: verify.Model<S, A> + Game<S, A>, S: std.Copy + std.Eq + std.Hash, A: std.Copy>(
+    m: M, max_states: u64, max_depth: u64
+) -> FlashEdge {
+    let seen: std.Set<S> = std.Set.new()
+    let best = FlashEdge {}
+    let frontier: Vec<S> = []
+    let frontier_paths: Vec<Vec<A>> = []
+    verify.Model.init(m, mut frontier)
+    for i in 0u64..frontier.len() {
+        seen.insert(frontier[i].clone())
+        frontier_paths.push([])
+    }
+    let scanned = 0u64
+    let depth = 0u64
+    while depth < max_depth && frontier.len() > 0u64 && scanned < max_states {
+        let next: Vec<S> = []
+        let next_paths: Vec<Vec<A>> = []
+        for i in 0u64..frontier.len() {
+            let acts: Vec<A> = []
+            verify.Model.actions(m, frontier[i], mut acts)
+            for j in 0u64..acts.len() {
+                // Only the attacker's own calls. Anything else in the sequence means it is not
+                // atomic, and a flash loan that needs a victim to cooperate is not a flash loan.
+                if Game.desc_of(m, acts[j]).actor != "attacker" { continue }
+                let .Some(s2) = verify.Model.step(m, frontier[i], acts[j]) else { continue }
+                if seen.contains(s2) { continue }
+                seen.insert(s2.clone())
+                scanned = scanned + 1u64
+                let path: Vec<A> = []
+                for k in 0u64..frontier_paths[i].len() { path.push(frontier_paths[i][k].clone()) }
+                path.push(acts[j].clone())
+                let settled = Game.settle_of(m, s2)
+                let profit = Game.payoff_of(m, settled, "attacker")
+                if profit > best.profit {
+                    best = FlashEdge {
+                        found: true, profit: profit
+                        path: descs_of<M, S, A>(m, path), after: Game.facts_of(m, settled)
+                        states: scanned
+                    }
+                }
+                next.push(s2.clone())
+                next_paths.push(move path)
+                if scanned >= max_states { break }
+            }
+            if scanned >= max_states { break }
+        }
+        frontier = move next
+        frontier_paths = move next_paths
+        depth = depth + 1u64
+    }
+    best.states = scanned
+    move best
+}
+
+pub fn flash_report(e: FlashEdge, label: str) -> Report {
+    if !e.found {
+        return Report {
+            verdict: Verdict.Proved
+            detail: "no self-contained sequence of the attacker's own calls ends ahead"
+            states: e.states, edges: 0u64, depth: 0u32, steps: []
+        }
+    }
+    let steps: Vec<ReplayStep> = [
+        ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "one transaction, borrowed capital, nobody else acting" }
+            facts: [], broken: "", profit: 0i64
+        }
+    ]
+    for i in 0u64..e.path.len() {
+        let last = i + 1u64 == e.path.len()
+        steps.push(ReplayStep {
+            act: e.path[i].clone()
+            facts: if last { e.after.clone() } else { [] }
+            broken: if last { label.clone() } else { "" }
+            profit: if last { e.profit } else { 0i64 }
+        })
+    }
+    Report {
+        verdict: Verdict.Violated, detail: label.clone()
+        states: e.states, edges: 0u64, depth: e.path.len().to_u32(), steps: move steps
+    }
+}
+
+pub const AMM_FLASH: str = "flash_profit"
+
+/// The attacker is funded as if they had borrowed the pool itself, because that is what a flash
+/// loan makes available and what the capital constraint everywhere else in this model assumes
+/// they do not have.
+pub fn run_amm_flash(p: Params, round_up: bool) -> Report {
+    let funded = Params { attacker_funds: p.reserve, ..p }
+    let m = Amm { p: funded, round_up: round_up, checks: 0u8 }
+    flash_report(flash_scan<Amm, AmmState, AmmAct>(m, 20_000u64, 6u64), AMM_FLASH)
+}

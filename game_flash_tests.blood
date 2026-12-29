@@ -1,0 +1,45 @@
+namespace breaker
+
+// A flash loan takes away the capital constraint and the waiting. What is left is the question of
+// whether the protocol can be beaten by its own arithmetic, alone, in one transaction.
+
+test "a correctly quoted pool cannot be beaten by its own arithmetic in one transaction" {
+    let honest = Amm { p: Params { attacker_funds: 10 }, round_up: false, checks: 0u8 }
+    let e = flash_scan<Amm, AmmState, AmmAct>(honest, 20_000u64, 6u64)
+    assert !e.found
+    assert e.profit == 0i64
+}
+
+test "a quote that rounds toward the trader pays for a round trip with borrowed money" {
+    let buggy = Amm { p: Params { attacker_funds: 10 }, round_up: true, checks: 0u8 }
+    let e = flash_scan<Amm, AmmState, AmmAct>(buggy, 20_000u64, 6u64)
+    assert e.found
+    assert e.profit > 0i64
+    // Self-contained by construction: no honest trader appears anywhere in the sequence.
+    for i in 0u64..e.path.len() {
+        assert e.path[i].actor == "attacker"
+    }
+}
+
+// The flash game and the ordering game are different questions and must not be confused: the
+// first needs nobody else, the second needs somebody else to be in front of.
+test "the ordering game needs a counterparty and the flash game must not use one" {
+    let order = order_scan<Amm, AmmState, AmmAct>(
+        Amm { p: Params {}, round_up: false, checks: 0u8 }, 20_000u64, 6u64
+    )
+    assert order.found
+    assert order.second.actor == "trader"
+
+    let flash = flash_scan<Amm, AmmState, AmmAct>(
+        Amm { p: Params { attacker_funds: 10 }, round_up: false, checks: 0u8 }, 20_000u64, 6u64
+    )
+    // Same pool, same honest quote: priority is worth something, but arithmetic alone is not.
+    assert !flash.found
+}
+
+test "an empty flash result reports as proved, never as a silent pass" {
+    let none = flash_report(FlashEdge { states: 7u64 }, AMM_FLASH)
+    assert none.verdict is Verdict.Proved
+    assert none.states == 7u64
+    assert none.steps.len() == 0u64
+}

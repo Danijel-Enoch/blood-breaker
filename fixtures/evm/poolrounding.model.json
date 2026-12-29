@@ -1,0 +1,32 @@
+{
+  "archetype": "amm",
+  "chain": "evm",
+  "root": "fixtures/evm",
+  "path": "src/PoolRounding.sol",
+  "contract": "PoolRounding",
+  "bug_1": true,
+  "bug_2": false,
+  "bug_3": false,
+  "check_1": false,
+  "check_2": false,
+  "check_3": false,
+  "check_4": true,
+  "params": {
+    "reserve": 10,
+    "trade_cap": 3,
+    "attacker_funds": 10,
+    "victim_funds": 3,
+    "max_depth": 6,
+    "max_states": 20000
+  },
+  "bindings": [
+    {
+      "action": "swap_forward",
+      "call": "swapXY(uint256)"
+    },
+    {
+      "action": "swap_back",
+      "call": "swapYX(uint256)"
+    }
+  ]
+}

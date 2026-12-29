@@ -120,7 +120,7 @@ semantics and the invariants; you say which real function plays each role.
 | Archetype | Models | Invariants |
 | --- | --- | --- |
 | `vault` | ERC-4626 share ledger — deposit, redeem, donate | `no_honest_loss`, `no_attacker_profit` |
-| `amm` | constant-product pool — swap, honest trader | `k_monotonic`, `reserves_nonzero`, `order_advantage` |
+| `amm` | constant-product pool — swap, honest trader | `k_monotonic`, `reserves_nonzero`, `order_advantage`, `flash_profit` |
 | `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position`, `order_decides_the_loss` |
 | `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation`, `liquidation_pays_its_cost` |
 | `bonding` | launchpad curve — buy, sell, graduate | `collateral_covers_redeemable`, `graduate_once` |
@@ -315,8 +315,43 @@ anybody's code. A test holds both directions.
 Confirmed ordering findings are filed **high**, not critical: both orderings are legal and
 nothing was stolen, so filing them level with a drained vault would be dishonest.
 
-The incentive questions each archetype poses are listed by `breaker archetypes` as `check_3`.
-Where an archetype has no `check_3`, the game has not been modelled yet — not that there isn't one.
+### The flash-loan game
+
+The third game is not about a protocol type at all, which is the point: a flash loan removes the
+two things that normally keep an attacker honest. They need no capital, and nobody else gets a
+transaction in edgewise. So `check_4` searches **only the attacker's own calls** for a
+self-contained sequence that ends ahead:
+
+```
+$ breaker verify poolrounding.model.json    # the same pool, quote rounding up instead of down
+  critical CONFIRMED on-chain: one transaction with borrowed capital ends ahead
+
+    1. attacker swaps 2 X -> Y   ...   6. attacker swaps 3 Y -> X   <- breaks flash_profit
+         attacker X 13   attacker Y 5        (borrowed 10)
+
+$ breaker verify poolflash.model.json       # the correctly rounded pool
+  info     no self-contained sequence with borrowed capital ends ahead
+```
+
+Filed `critical` where the ordering game is filed `high`, and the difference is the whole point:
+this one needs no counterparty, no capital and no waiting. Anybody can run it today for the price
+of the gas. The PoC mints the borrowed amount in `setUp` and asserts the attacker ends holding
+strictly more — which is the loan repaid plus the remainder.
+
+Note that the same pool is clean under the ordering game's sibling test and dirty here, and the
+correctly-rounded pool is the reverse: sequencing pays on it, arithmetic does not. **Three games,
+three different answers about the same contract**, which is why they are three checks.
+
+### Adding a game to a protocol this does not model yet
+
+A bridge, an oracle, a CDP — the extension point is one trait. `Game` asks four things: who an
+action belongs to, what that party is maximising, what the protocol itself does next, and how to
+tabulate a state. Implement it for an archetype and all three scans work on it, because the
+scanners are generic over `verify.Model` and know nothing about any particular protocol.
+
+The incentive questions each archetype poses are listed by `breaker archetypes` as `check_3` and
+`check_4`. Where an archetype has neither, the game has not been modelled yet — not that there
+isn't one.
 
 ## The bound, stated honestly
 

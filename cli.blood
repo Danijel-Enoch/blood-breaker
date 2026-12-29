@@ -168,6 +168,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     r.findings.push(spec.finding(spec.solve()))
     // The ordering game is its own finding: same spec, different question.
     match spec.order_game() { std.Option.Some(g) => r.findings.push(spec.order_finding(g)), _ => {} }
+    match spec.flash_game() { std.Option.Some(g) => r.findings.push(spec.flash_finding(g)), _ => {} }
     r.sort()
     r.tally()
     report_out(r, args)
@@ -186,6 +187,7 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std
         if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
         r.findings.push(verify_poc(spec, spec.solve()))
         match spec.order_game() { std.Option.Some(g) => r.findings.push(verify_order_poc(spec, g)), _ => {} }
+        match spec.flash_game() { std.Option.Some(g) => r.findings.push(verify_flash_poc(spec, g)), _ => {} }
     }
     r.sort()
     r.tally()
@@ -219,6 +221,7 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, st
     if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
     r.findings.push(verify_poc(spec, spec.solve()))
     match spec.order_game() { std.Option.Some(g) => r.findings.push(verify_order_poc(spec, g)), _ => {} }
+    match spec.flash_game() { std.Option.Some(g) => r.findings.push(verify_flash_poc(spec, g)), _ => {} }
     r.sort()
     r.tally()
     report_out(r, args)

@@ -71,6 +71,9 @@ pub struct Spec {
     pub check_1: bool = true
     pub check_2: bool = true
     pub check_3: bool = true
+    /// The flash-loan question: is there a self-contained sequence of the attacker's own calls,
+    /// with borrowed capital, that ends ahead?
+    pub check_4: bool = true
     pub params: SpecParams = SpecParams {}
     pub bindings: Vec<Binding> = []
     /// Extra import lines for the generated PoC, verbatim. Needed whenever the target's
@@ -128,6 +131,8 @@ pub fn archetype_help() -> str {
     out.push("           check_2 reserves_nonzero      neither side of the pool can be emptied\n")
     out.push("           check_3 order_advantage       GAME: what being sequenced ahead of an honest\n")
     out.push("                                         trader is worth\n")
+    out.push("           check_4 flash_profit          GAME: whether the attacker's own calls, with\n")
+    out.push("                                         borrowed capital, end ahead in one transaction\n")
     out.push("           actions swap\n\n")
     out.push("margin   order book with a lagging mark\n")
     out.push("           bug_1  the margin check reads the lagging mark while fills settle at the book\n")
@@ -225,6 +230,25 @@ pub fn Spec.order_game(s: Spec) -> Option<Report> {
     if s.archetype == "amm" { return .Some(run_amm_order(p, s.bug_1)) }
     if s.archetype == "margin" { return .Some(run_clob_order(p, s.bug_1)) }
     .None
+}
+
+/// The flash-loan game, where the archetype has one.
+pub fn Spec.flash_game(s: Spec) -> Option<Report> {
+    if !s.check_4 { return .None }
+    let p = s.params.to_params()
+    if s.archetype == "amm" { return .Some(run_amm_flash(p, s.bug_1)) }
+    .None
+}
+
+pub fn Spec.flash_finding(s: Spec, r: Report) -> Finding {
+    let f = s.finding(r)
+    f.id = "breaker/${s.archetype}.${r.detail}"
+    if r.verdict is Verdict.Violated {
+        f.title = "unverified: one transaction with borrowed capital ends ahead by ${r.steps[r.steps.len() - 1u64].profit}"
+    } else {
+        f.title = "no self-contained sequence with borrowed capital ends ahead, within the searched bound"
+    }
+    move f
 }
 
 /// The ordering result as a finding. Severity is deliberately capped at medium even when the

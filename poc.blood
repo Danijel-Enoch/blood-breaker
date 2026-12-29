@@ -24,6 +24,8 @@ pub const CLAIM_CURVE: str = "curve still covers its holders"
 /// in one test, so the assertion compares two real balances rather than trusting the model's
 /// arithmetic about either of them.
 pub const CLAIM_ORDER: str = "sequencing is worth nothing here"
+/// The flash game's claim: borrowed capital alone did not beat the contract's own arithmetic.
+pub const CLAIM_FLASH: str = "the borrowed round trip did not profit"
 
 /// The assertion message the archetype's PoC carries.
 pub fn claim_of(s: Spec) -> str {
@@ -261,6 +263,10 @@ pub fn order_suite(s: Spec) -> str { "Breaker_${contract_of(s)}_Order" }
 
 pub fn order_path(s: Spec) -> str { std.path.join(s.root, "test/${order_suite(s)}.t.sol") }
 
+pub fn flash_suite(s: Spec) -> str { "Breaker_${contract_of(s)}_Flash" }
+
+pub fn flash_path(s: Spec) -> str { std.path.join(s.root, "test/${flash_suite(s)}.t.sol") }
+
 /// Two ERC-20s rather than one: a pool needs both sides, and the ordering question is about what
 /// one of them is worth after somebody else has traded.
 priv fn pool_interface(s: Spec) -> str {
@@ -289,9 +295,10 @@ priv fn swap_call(s: Spec, a: ActDesc) -> str {
 /// one state, so the test runs them both from the same point and compares. Nothing here asserts
 /// that a bug exists — the pool may be flawless — only that going first is worth something, which
 /// is a fact about the deployed curve and not about the model.
-priv fn amm_order_body(s: Spec, r: Report) -> str {
+/// The pool harness both amm proofs stand on. Shared so the ordering proof and the flash proof
+/// cannot drift into funding the attacker differently and disagreeing about what "ahead" means.
+priv fn amm_harness(s: Spec, suite: str, attacker_funds: u64) -> str {
     let name = contract_of(s)
-    let suite = order_suite(s)
     let p = s.params.to_params()
     let out: str = "contract $suite is Test {\n"
     out.push("    I$name target;\n    BreakerToken tokenX;\n    BreakerToken tokenY;\n")
@@ -308,7 +315,7 @@ priv fn amm_order_body(s: Spec, r: Report) -> str {
     }
     out.push("        tokenX.mint(address(target), ${p.reserve});\n")
     out.push("        tokenY.mint(address(target), ${p.reserve});\n")
-    out.push("        tokenX.mint(attacker, ${p.attacker_funds});\n")
+    out.push("        tokenX.mint(attacker, ${attacker_funds});\n")
     out.push("        tokenX.mint(trader, ${p.victim_funds});\n")
     out.push("        vm.startPrank(attacker);\n")
     out.push("        tokenX.approve(address(target), type(uint256).max);\n")
@@ -317,12 +324,41 @@ priv fn amm_order_body(s: Spec, r: Report) -> str {
     out.push("        tokenX.approve(address(target), type(uint256).max);\n")
     out.push("        tokenY.approve(address(target), type(uint256).max);\n        vm.stopPrank();\n")
     out.push("    }\n\n")
-
     out.push("    /// What the attacker is holding, both sides valued alike — the same measure the\n")
     out.push("    /// model compares, so the two cannot disagree about what \"ahead\" means.\n")
     out.push("    function held() internal view returns (uint256) {\n")
     out.push("        return tokenX.balanceOf(attacker) + tokenY.balanceOf(attacker);\n    }\n\n")
+    move out
+}
 
+/// The flash-loan proof-of-concept.
+///
+/// The borrowed capital is simply minted to the attacker in `setUp`: what a real flash loan adds
+/// is the obligation to give it back in the same transaction, and the assertion here — that they
+/// end holding strictly more than they were handed — is exactly that obligation plus a profit.
+/// A sequence that passes this repays the loan and keeps the difference.
+priv fn amm_flash_body(s: Spec, r: Report) -> str {
+    let p = s.params.to_params()
+    let loan = p.reserve
+    let out: str = amm_harness(s, flash_suite(s), loan)
+    out.push("    function test_breaker_flash_profit() public {\n")
+    out.push("        // The whole sequence is the attacker's own calls, in one transaction.\n")
+    out.push("        uint256 borrowed = held();\n\n")
+    for i in 0u64..r.steps.len() {
+        let a = r.steps[i].act
+        if a.kind == "init" { continue }
+        out.push("        // ${a.text}\n")
+        out.push(swap_call(s, a))
+    }
+    out.push("\n        // More than was borrowed means the loan is repayable and the remainder is\n")
+    out.push("        // profit, taken out of the pool with no capital and no counterparty.\n")
+    out.push("        assertGt(held(), borrowed, \"$CLAIM_FLASH\");\n")
+    out.push("    }\n}\n")
+    move out
+}
+
+priv fn amm_order_body(s: Spec, r: Report) -> str {
+    let out: str = amm_harness(s, order_suite(s), s.params.to_params().attacker_funds)
     out.push("    function test_breaker_order_advantage() public {\n")
     // Everything before the pair: both orderings start from the same place.
     let pending_a = ActDesc { kind: "", actor: "", text: "" }
@@ -355,6 +391,17 @@ priv fn amm_order_body(s: Spec, r: Report) -> str {
     out.push("        assertGt(goingFirst, goingSecond, \"$CLAIM_ORDER\");\n")
     out.push("    }\n}\n")
     move out
+}
+
+pub fn poc_flash_solidity(s: Spec, r: Report) -> str {
+    if s.archetype == "amm" {
+        let out: str = header(s, r)
+        out.push(mock_erc20())
+        out.push(pool_interface(s))
+        out.push(amm_flash_body(s, r))
+        return move out
+    }
+    sequence_only(s, r)
 }
 
 /// The ordering PoC, where the archetype has a venue the generator can stand up.
@@ -491,6 +538,56 @@ pub fn verify_order_poc(s: Spec, r: Report) -> Finding
         discard_poc(path)
         base.confidence = "low"
         base.detail = "${base.detail}\nThe ordering PoC did not compile, so nothing is decided either way.\n${first_line(got.out)}"
+    }
+    move base
+}
+
+/// Runs the flash-loan proof-of-concept and lets `forge` decide.
+pub fn verify_flash_poc(s: Spec, r: Report) -> Finding
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let base = s.flash_finding(r)
+    if !(r.verdict is Verdict.Violated) { return move base }
+    if s.archetype != "amm" {
+        base.detail = "${base.detail}\nNo flash PoC is generated for the ${s.archetype} archetype: reproducing it needs ${venue_of(s)}."
+        return move base
+    }
+
+    let path = flash_path(s)
+    let dir = std.path.parent(path) ?? s.root.clone()
+    ignore_io(try std.sys.Fs.make_dir_all(dir))
+    let .Ok(_) = try std.sys.write_text(path, poc_flash_solidity(s, r)) else {
+        base.detail = "${base.detail} (could not write the flash PoC to $path)"
+        return move base
+    }
+    if !have("forge") {
+        base.detail = "${base.detail}\nFlash PoC written to $path, but forge is not installed to run it."
+        return move base
+    }
+
+    let got = run("forge", ["test", "--match-contract", "^${flash_suite(s)}$"], s.root)
+    if got.ok {
+        // Critical, unlike the ordering finding. This one needs no counterparty, no capital and
+        // no waiting: anybody can run it, today, for the price of the gas.
+        base.severity = Severity.Critical.label()
+        base.confidence = "confirmed"
+        base.title = "CONFIRMED on-chain: one transaction with borrowed capital ends ahead"
+        base.detail = "${base.detail}\nThe attacker's own calls, replayed in a single transaction against the real contract, finished holding more than they borrowed. PoC: $path"
+    } else if got.out.contains(CLAIM_FLASH) {
+        discard_poc(path)
+        base.severity = Severity.Info.label()
+        base.confidence = "refuted"
+        base.title = "refuted on the real contract: borrowed capital alone does not profit"
+        base.detail = "${base.detail}\nThe sequence ran in full and ended no better than it started, so the profit is an artefact of the archetype's arithmetic rather than of this code."
+    } else if got.out.contains("[FAIL") {
+        discard_poc(path)
+        base.confidence = "inconclusive"
+        base.title = "inconclusive: the flash sequence never executed"
+        base.detail = "${base.detail}\nThe PoC compiled, but the sequence reverted before its assertion, so nothing was learned.\n${fail_line(got.out)}"
+    } else {
+        discard_poc(path)
+        base.confidence = "low"
+        base.detail = "${base.detail}\nThe flash PoC did not compile, so nothing is decided either way.\n${first_line(got.out)}"
     }
     move base
 }

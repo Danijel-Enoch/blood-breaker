@@ -101,32 +101,88 @@ pub fn expect_order(s: Spec, confidence: str, severity: str) needs { std.sys.Fs,
     }
 }
 
+/// As `expect_order`, for the flash-loan game.
+pub fn expect_flash(s: Spec, confidence: str, severity: str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(g) = s.flash_game() else { assert false; return }
+    let f = verify_flash_poc(s, g)
+    assert f.confidence == confidence
+    assert f.severity == severity
+    if confidence == "confirmed" {
+        assert exists(flash_path(s))
+    } else {
+        assert !exists(flash_path(s))
+    }
+}
+
+/// The pool fixtures asked only the flash-loan question, with the attacker funded as if they had
+/// borrowed the pool.
+pub fn flash_fixture(contract: str, bug: bool) -> Spec {
+    let s = pool_fixture(contract)
+    s.bug_1 = bug
+    s.check_3 = false
+    s.check_4 = true
+    s.params.attacker_funds = 10
+    move s
+}
+
 // --- the four verdicts, one fixture each ------------------------------------------------
 
 // The test that matters most: BloodBreaker must confirm an attack on the vulnerable contract and
 // refute the identical attack on the patched one. A tool that only ever agrees with its own model
 // is worse than no tool, because it launders a guess into a finding.
 
-test "forge confirms the attack on the vulnerable vault" {
+// Every expectation that drives `forge` lives in this one test, and that is deliberate.
+//
+// `blood test` runs tests in parallel, they all share the `fixtures/evm` Foundry project, and a
+// refuted PoC is *deleted* from it — so a file vanishing mid-compile fails whichever other test
+// happened to be building at that moment. That showed up as an intermittent failure in the audit
+// test, which is a worse outcome than a coarser test: a suite that fails at random teaches people
+// to re-run it until it passes. One test, run in order, cannot race itself.
+test "the PoC harness adjudicates every verdict against the real fixtures" {
     provide { std.sys.Host } {
         if !forge_ready() { return }
+
+        // The test that matters most: BloodBreaker must confirm an attack on the vulnerable
+        // contract and refute the identical attack on the patched one. A tool that only ever
+        // agrees with its own model is worse than no tool, because it launders a guess.
         expect_poc(vault_fixture("Vault"), "confirmed", Severity.Critical.label())
-    }
-}
-
-test "and refutes the identical attack on the patched one" {
-    provide { std.sys.Host } {
-        if !forge_ready() { return }
         expect_poc(vault_fixture("VaultFixed"), "refuted", Severity.Info.label())
-    }
-}
 
-test "a sequence that reverts before its assertion is inconclusive, never refuted" {
-    provide { std.sys.Host } {
-        if !forge_ready() { return }
         // The gate the generated harness does not know to open. Nothing was learned here, and
         // calling it "refuted" would be a false negative wearing a clean result's clothes.
         expect_poc(vault_fixture("VaultNeedsSetup"), "inconclusive", Severity.Medium.label())
+
+        // The second archetype with a PoC generator, both directions.
+        expect_poc(curve_fixture("Curve"), "confirmed", Severity.Critical.label())
+        expect_poc(curve_fixture("CurveFixed"), "refuted", Severity.Info.label())
+
+        // And the game-theoretic finding, which has to be adjudicated or it is just the model's
+        // arithmetic about a curve nobody deployed. A scan that reports an ordering advantage
+        // against every contract is reporting its own archetype.
+        expect_order(pool_fixture("Pool"), "confirmed", Severity.High.label())
+        expect_order(pool_fixture("PoolFixed"), "refuted", Severity.Info.label())
+
+        // And the flash-loan game, which needs neither a counterparty nor capital. The pair is
+        // the same discipline again: the pool whose quote rounds toward the trader can be beaten
+        // by its own arithmetic in one transaction, and the one that rounds correctly cannot.
+        expect_flash(flash_fixture("PoolRounding", true), "confirmed", Severity.Critical.label())
+        expect_flash(flash_fixture("Pool", false), "medium", Severity.Info.label())
+
+        // `audit` is the command an agent is pointed at, so it is the one that must not hand back
+        // the model's own opinion. `--fail-on high` is the discriminator: a confirmed finding is
+        // critical and trips it, a refuted one is info and does not. Before `audit` adjudicated,
+        // both fixtures produced medium/unverified and both of these exited clean.
+        let broken = cmd_audit([
+            "fixtures/evm", "fixtures/evm/vault.model.json"
+            "--no-slither", "--quiet", "--fail-on", "high"
+        ])
+        assert broken == EXIT_FOUND
+
+        let fixed = cmd_audit([
+            "fixtures/evm", "fixtures/evm/vaultfixed.model.json"
+            "--no-slither", "--quiet", "--fail-on", "high"
+        ])
+        assert fixed == EXIT_CLEAN
     }
 }
 
@@ -138,26 +194,3 @@ test "a sequence that reverts before its assertion is inconclusive, never refute
 //
 //   breaker verify <spec with deploy: "address(new NoSuchContract())"> --json
 //   -> confidence "low", severity "medium", and the PoC removed rather than left to break a build.
-
-// The second archetype with a PoC generator, and so the second that can reach a fact rather than
-// a lead. Both directions in one test: `blood test` runs tests in parallel and these drive forge
-// in the shared fixture project, so keeping the pair sequential keeps the suite honest about
-// which one failed.
-test "the curve drain confirms on the vulnerable curve and is refuted on the patched one" {
-    provide { std.sys.Host } {
-        if !forge_ready() { return }
-        expect_poc(curve_fixture("Curve"), "confirmed", Severity.Critical.label())
-        expect_poc(curve_fixture("CurveFixed"), "refuted", Severity.Info.label())
-    }
-}
-
-// A game-theoretic finding is a hypothesis until forge runs both orderings from one state and
-// measures the difference. The pair matters more here than anywhere else in this tool: a scan
-// that reports an ordering advantage against every contract is reporting its own archetype.
-test "sequencing pays on a curve and buys nothing on a fixed-rate pool" {
-    provide { std.sys.Host } {
-        if !forge_ready() { return }
-        expect_order(pool_fixture("Pool"), "confirmed", Severity.High.label())
-        expect_order(pool_fixture("PoolFixed"), "refuted", Severity.Info.label())
-    }
-}
