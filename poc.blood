@@ -15,6 +15,16 @@ namespace breaker
 /// drift. Finding this string in forge's output is what distinguishes "the attack ran and did not
 /// work" from "the sequence never got that far".
 pub const CLAIM: str = "depositor kept their deposit"
+/// The bonding curve's own claim. Each archetype needs its own sentence — the assertion is a
+/// different statement — but every one of them must be findable in forge's output, because that
+/// is what separates "the attack ran and did not work" from "the sequence never got that far".
+pub const CLAIM_CURVE: str = "curve still covers its holders"
+
+/// The assertion message the archetype's PoC carries.
+pub fn claim_of(s: Spec) -> str {
+    if s.archetype == "bonding" { return CLAIM_CURVE.clone() }
+    CLAIM.clone()
+}
 
 priv fn bind_or(s: Spec, action: str, fallback: str) -> str {
     let got = s.call_for(action)
@@ -69,6 +79,13 @@ priv fn target_interface(s: Spec) -> str {
     if s.archetype == "amm" {
         out.push("    function ${bind_or(s, "swap_forward", "swapXY(uint256)")} external returns (uint256);\n")
         out.push("    function ${bind_or(s, "swap_back", "swapYX(uint256)")} external returns (uint256);\n")
+    } else if s.archetype == "bonding" {
+        out.push("    function ${bind_or(s, "buy", "buy(uint256)")} external;\n")
+        out.push("    function ${bind_or(s, "sell", "sell(uint256)")} external;\n")
+        out.push("    function ${bind_or(s, "graduate", "graduate()")} external;\n")
+        out.push("    function ${bind_or(s, "tokens", "tokens(address)")} external view returns (uint256);\n")
+        out.push("    function ${bind_or(s, "sold", "sold()")} external view returns (uint256);\n")
+        out.push("    function ${bind_or(s, "cost", "cost(uint256,uint256)")} external view returns (uint256);\n")
     } else if s.archetype == "vault" {
         out.push("    function ${bind_or(s, "deposit", "deposit(uint256)")} external returns (uint256);\n")
         out.push("    function ${bind_or(s, "redeem", "redeem(uint256)")} external returns (uint256);\n")
@@ -147,6 +164,64 @@ priv fn venue_of(s: Spec) -> str {
     "a live order book and a mark oracle"
 }
 
+priv fn curve_body(s: Spec, r: Report) -> str {
+    let name = contract_of(s)
+    let suite = poc_suite(s)
+    let p = s.params.to_params()
+    let out: str = "contract $suite is Test {\n"
+    out.push("    I$name target;\n    BreakerToken asset;\n")
+    out.push("    address attacker = address(0xA11CE);\n")
+    out.push("    address holder = address(0xB0B);\n\n")
+    out.push("    function setUp() public {\n")
+    out.push("        asset = new BreakerToken();\n")
+    for i in 0u64..s.setup_extra.len() { out.push("        ${s.setup_extra[i]}\n") }
+    if s.deploy.len() > 0u64 {
+        out.push("        target = I$name(${s.deploy});\n")
+    } else {
+        out.push("        // EDIT ME if the constructor takes anything else; `deploy` in the spec overrides this.\n")
+        out.push("        target = I$name(deployCode(\"$name.sol:$name\", abi.encode(address(asset))));\n")
+    }
+    out.push("        asset.mint(attacker, ${p.attacker_funds});\n")
+    out.push("        asset.mint(holder, ${p.victim_funds});\n")
+    out.push("        vm.prank(attacker);\n        asset.approve(address(target), type(uint256).max);\n")
+    out.push("        vm.prank(holder);\n        asset.approve(address(target), type(uint256).max);\n")
+    out.push("    }\n\n")
+    out.push("    function test_breaker_${r.detail}() public {\n")
+
+    for i in 0u64..r.steps.len() {
+        let st = r.steps[i]
+        let a = st.act
+        if a.kind == "init" { continue }
+        out.push("        // ${st.n_label(i)}${a.text}\n")
+        if a.kind == "buy" {
+            // The earlier holder and the attacker call the same function; which address makes
+            // the call is the whole difference between funding the curve and draining it.
+            let who = if a.actor == "holder" { "holder" } else { "attacker" }
+            out.push("        vm.prank($who);\n")
+            out.push("        target.${call_name(bind_or(s, "buy", "buy(uint256)"))}(${a.amount});\n")
+        } else if a.kind == "sell" {
+            out.push("        vm.prank(attacker);\n")
+            out.push("        target.${call_name(bind_or(s, "sell", "sell(uint256)"))}(${a.amount});\n")
+        } else if a.kind == "graduate" {
+            out.push("        target.${call_name(bind_or(s, "graduate", "graduate()"))}();\n")
+        }
+        if st.broken.len() > 0u64 {
+            out.push("        // the model says ${st.broken} is broken at this point\n")
+        }
+        out.push("\n")
+    }
+
+    out.push("        // What the curve still owes: the walk from where it now stands back down to\n")
+    out.push("        // zero, priced by the contract's own curve rather than by this test.\n")
+    out.push("        uint256 owed = target.${call_name(bind_or(s, "cost", "cost(uint256,uint256)"))}(0, target.${call_name(bind_or(s, "sold", "sold()"))}());\n")
+    out.push("        uint256 held = asset.balanceOf(address(target));\n\n")
+    out.push("        // Holding less than it owes means a sell took more than its steps were worth,\n")
+    out.push("        // and whoever is left holding tokens is the one who cannot get out.\n")
+    out.push("        assertLt(held, owed, \"$CLAIM_CURVE\");\n")
+    out.push("    }\n}\n")
+    move out
+}
+
 /// The archetypes whose attack needs a venue the generator cannot stand up on its own get the
 /// sequence written out as a checklist instead of a silently wrong test.
 priv fn sequence_only(s: Spec, r: Report) -> str {
@@ -175,6 +250,13 @@ pub fn poc_suite(s: Spec) -> str { "Breaker_${contract_of(s)}" }
 pub fn poc_path(s: Spec) -> str { std.path.join(s.root, "test/${poc_suite(s)}.t.sol") }
 
 pub fn poc_solidity(s: Spec, r: Report) -> str {
+    if s.archetype == "bonding" {
+        let out: str = header(s, r)
+        out.push(mock_erc20())
+        out.push(target_interface(s))
+        out.push(curve_body(s, r))
+        return move out
+    }
     if s.archetype == "vault" {
         let out: str = header(s, r)
         out.push(mock_erc20())
@@ -269,7 +351,7 @@ pub fn verify_poc(s: Spec, r: Report) -> Finding
         base.confidence = "confirmed"
         base.title = "CONFIRMED on-chain: ${r.detail} broken in ${r.steps.len() - 1u64} actions"
         base.detail = "${base.detail}\nThe synthesised sequence was replayed against the real contract by forge and reproduced the loss. PoC: $path"
-    } else if got.out.contains(CLAIM) {
+    } else if got.out.contains(claim_of(s)) {
         // The assertion itself failed, so the sequence executed in full and the attack did not
         // work. That is a real negative result.
         discard_poc(path)

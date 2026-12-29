@@ -53,6 +53,22 @@ pub fn forge_ready() -> bool needs { std.sys.Process, std.sys.Fs } {
     have("forge") && exists("fixtures/evm/lib/forge-std/src/Test.sol")
 }
 
+/// The bonding-curve fixtures. Same shape as `vault_fixture`: one builder, one contract name.
+pub fn curve_fixture(contract: str) -> Spec {
+    Spec {
+        archetype: "bonding", chain: "evm", root: "fixtures/evm"
+        path: "src/$contract.sol", contract: contract.clone()
+        params: SpecParams { attacker_funds: 4, victim_funds: 3, trade_cap: 3, dust: 0 }
+        bindings: [
+            Binding { action: "buy", call: "buy(uint256)" }
+            Binding { action: "sell", call: "sell(uint256)" }
+            Binding { action: "tokens", call: "tokens(address)" }
+            Binding { action: "sold", call: "sold()" }
+            Binding { action: "cost", call: "cost(uint256,uint256)" }
+        ]
+    }
+}
+
 // --- the four verdicts, one fixture each ------------------------------------------------
 
 // The test that matters most: BloodBreaker must confirm an attack on the vulnerable contract and
@@ -90,3 +106,15 @@ test "a sequence that reverts before its assertion is inconclusive, never refute
 //
 //   breaker verify <spec with deploy: "address(new NoSuchContract())"> --json
 //   -> confidence "low", severity "medium", and the PoC removed rather than left to break a build.
+
+// The second archetype with a PoC generator, and so the second that can reach a fact rather than
+// a lead. Both directions in one test: `blood test` runs tests in parallel and these drive forge
+// in the shared fixture project, so keeping the pair sequential keeps the suite honest about
+// which one failed.
+test "the curve drain confirms on the vulnerable curve and is refuted on the patched one" {
+    provide { std.sys.Host } {
+        if !forge_ready() { return }
+        expect_poc(curve_fixture("Curve"), "confirmed", Severity.Critical.label())
+        expect_poc(curve_fixture("CurveFixed"), "refuted", Severity.Info.label())
+    }
+}

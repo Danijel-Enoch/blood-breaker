@@ -1,0 +1,41 @@
+namespace breaker
+
+priv fn curve_proof(offset: bool, unlatched: bool, checks: u8) -> verify.Proof<CurveAct> {
+    let p = Params {}
+    verify.spec<Curve, CurveState, CurveAct>(Curve {
+        p: p, sell_offset: offset, unlatched_graduation: unlatched, checks: checks
+    })
+        .try_explore(.{ name: "bonding", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "a curve that refunds down the steps it charged up stays solvent" {
+    curve_proof(false, false, CURVE_COVERED | CURVE_ONCE).assert_proved()
+}
+
+test "refunding from one step too high leaves the curve unable to pay its holders" {
+    curve_proof(true, false, CURVE_COVERED).assert_violated()
+}
+
+test "a graduation that never latches runs twice" {
+    curve_proof(false, true, CURVE_ONCE).assert_violated()
+}
+
+test "each bonding bug breaks only its own invariant" {
+    curve_proof(true, false, CURVE_ONCE).assert_proved()
+    curve_proof(false, true, CURVE_COVERED).assert_proved()
+}
+
+// The curve maths itself, independent of the search: going up and coming back down must be the
+// same walk. This is the whole type in one assertion.
+test "cost and refund are mirror images unless the offset bug is on" {
+    let honest = Curve { p: Params {}, sell_offset: false, unlatched_graduation: false, checks: CHECKS_ALL }
+    let buggy = Curve { p: Params {}, sell_offset: true, unlatched_graduation: false, checks: CHECKS_ALL }
+    for from in 0u64..6u64 {
+        for n in 1u64..4u64 {
+            if n > from { continue }
+            assert curve_refund(honest, from, n) == curve_cost(from - n, n)
+            assert curve_refund(buggy, from, n) > curve_refund(honest, from, n)
+        }
+    }
+}

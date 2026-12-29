@@ -95,6 +95,7 @@ pub fn Spec.solve(s: Spec) -> Report {
     if s.archetype == "amm" { return run_amm(p, s.bug_1, checks) }
     if s.archetype == "margin" { return run_clob(p, s.bug_1, checks) }
     if s.archetype == "lending" { return run_lend(p, s.bug_1, s.bug_2, checks) }
+    if s.archetype == "bonding" { return run_curve(p, s.bug_1, s.bug_2, checks) }
     run_vault(p, s.bug_1, s.bug_2, checks)
 }
 
@@ -122,7 +123,13 @@ pub fn archetype_help() -> str {
     out.push("           bug_2  interest lands on the account's debt but not the market's total\n")
     out.push("           check_1 no_stuck_liquidation  nothing is ever underwater while liquidation refuses to run\n")
     out.push("           check_2 debt_conservation     total_debt equals the sum of per-account debts\n")
-    out.push("           actions post, borrow, repay, accrue, drop, tick, liquidate\n")
+    out.push("           actions post, borrow, repay, accrue, drop, tick, liquidate\n\n")
+    out.push("bonding  launchpad bonding curve — mint up the curve, burn back down it\n")
+    out.push("           bug_1  a sell refunds from one step higher than the buy charged\n")
+    out.push("           bug_2  graduation is never latched, so the sweep can run again\n")
+    out.push("           check_1 collateral_covers_redeemable  the curve can always pay the walk back down\n")
+    out.push("           check_2 graduate_once       the sale migrates at most once\n")
+    out.push("           actions buy, sell, graduate\n")
     move out
 }
 
@@ -135,6 +142,13 @@ pub fn scaffold(archetype: str, root: str, contract: str) -> Spec {
             Binding { action: "swap_forward", call: "" }
             Binding { action: "swap_back", call: "" }
             Binding { action: "reserves", call: "" }
+        ]
+    } else if archetype == "bonding" {
+        s.bindings = [
+            Binding { action: "buy", call: "" }
+            Binding { action: "sell", call: "" }
+            Binding { action: "graduate", call: "" }
+            Binding { action: "tokens", call: "" }
         ]
     } else if archetype == "lending" {
         s.bindings = [

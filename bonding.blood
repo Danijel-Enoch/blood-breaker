@@ -1,0 +1,228 @@
+namespace breaker
+
+/// A launchpad bonding curve: tokens are minted along a rising price curve and burned back down
+/// it, with the quote asset held as collateral until the sale graduates to a real pool.
+///
+/// `sold` is the position on the curve, and the only thing the price depends on. The whole type
+/// turns on one question: does the path down refund exactly what the path up charged? Every
+/// answer other than "yes" is a free round trip for whoever notices.
+@derive(Copy, Eq, Hash, Show)
+pub struct CurveState {
+    pub sold: u64
+    /// Quote asset the curve is holding.
+    pub collateral: u64
+    pub atk_tokens: u64
+    pub atk_quote: u64
+    /// An earlier, honest holder. The over-refund is paid out of *their* money — a curve with one
+    /// participant can never overpay, because there is nothing in it but their own deposit.
+    pub hold_tokens: u64
+    /// The honest holder buys once. Repeated honest cycling is not the threat being modelled.
+    pub hold_in: bool
+    pub graduated: bool
+    /// How many times the sale has migrated. The honest answer is never more than one.
+    pub migrations: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CurveAct {
+    Buy { amount: u64 }
+    /// The earlier holder's purchase, which is what funds the curve.
+    HolderBuy { amount: u64 }
+    Sell { amount: u64 }
+    /// Migrate the sale to a real pool once the curve has sold out.
+    Graduate
+}
+
+/// Two switchable weaknesses, both of them ordinary mistakes rather than exotic ones.
+///
+/// `sell_offset` is the off-by-one that makes the curve refund from one step too high — the
+/// single most common way a bonding curve pays out more than it took in. `unlatched_graduation`
+/// is a migration that never records that it happened.
+pub struct Curve {
+    pub p: Params
+    pub sell_offset: bool
+    pub unlatched_graduation: bool
+    pub checks: u8
+}
+
+/// `collateral_covers_redeemable`: the curve always holds at least what the walk back down to
+/// zero would pay out.
+///
+/// Not "a round trip never profits". Buying before someone else's buy and selling after it is
+/// profitable on *every* correct rising curve — that is the mechanic, not a bug — and asserting
+/// otherwise makes the model call correct contracts broken.
+pub const CURVE_COVERED: u8 = INV_A
+/// `graduate_once`: the sale migrates at most once, whatever order the calls arrive in.
+pub const CURVE_ONCE: u8 = INV_B
+
+/// The price of the `i`-th token on the curve, one-indexed so the first token costs something.
+pub fn curve_price(i: u64) -> u64 { i + 1u64 }
+
+/// What `n` tokens cost when the curve stands at `from`.
+pub fn curve_cost(from: u64, n: u64) -> u64 {
+    let total = 0u64
+    for k in 0u64..n { total = total + curve_price(from + k) }
+    total
+}
+
+/// What `n` tokens refund when the curve stands at `from`.
+///
+/// Correct is the mirror of `curve_cost`: come back down the same steps you went up. The bug
+/// refunds from one step higher, so every round trip returns more than it cost.
+pub fn curve_refund(m: Curve, from: u64, n: u64) -> u64 {
+    if n > from { return 0u64 }
+    if m.sell_offset { return curve_cost(from - n + 1u64, n) }
+    curve_cost(from - n, n)
+}
+
+/// What the curve owes: the honest walk from where it stands back down to zero.
+///
+/// Deliberately the honest figure even when the bug is on. The over-refund is not a promise the
+/// contract has made, it is one it keeps *when a sell happens* — so measuring the promise with the
+/// buggy formula would break this invariant before any over-refund had occurred, and no PoC
+/// reading a real balance could ever reproduce that.
+pub fn curve_redeemable(s: CurveState) -> u64 { curve_cost(0u64, s.sold) }
+
+/// The point at which the sale is full and may migrate. Set below what the attacker can afford
+/// on purpose: a graduation nobody can reach is a transition the search never exercises.
+pub fn curve_target(m: Curve) -> u64 { if m.p.trade_cap > 1u64 { m.p.trade_cap - 1u64 } else { 1u64 } }
+
+impl verify.Model<CurveState, CurveAct> for Curve {
+    fn init(m: Curve, mut out: Vec<CurveState>) {
+        out.push(CurveState {
+            sold: 0u64, collateral: 0u64
+            atk_tokens: 0u64, atk_quote: m.p.attacker_funds
+            hold_tokens: 0u64, hold_in: false
+            graduated: false, migrations: 0u64
+        })
+    }
+
+    fn actions(m: Curve, s: CurveState, mut out: Vec<CurveAct>) {
+        for n in 1u64..(m.p.trade_cap + 1u64) {
+            if curve_cost(s.sold, n) <= s.atk_quote { out.push(CurveAct.Buy { amount: n }) }
+            if n <= s.atk_tokens { out.push(CurveAct.Sell { amount: n }) }
+            if !s.hold_in && curve_cost(s.sold, n) <= m.p.victim_funds {
+                out.push(CurveAct.HolderBuy { amount: n })
+            }
+        }
+        // Capped so an unlatched graduation cannot spin the search forever: two migrations
+        // already prove the point, and a third says nothing a second did not.
+        if s.sold >= curve_target(m) && s.migrations < 2u64 { out.push(CurveAct.Graduate) }
+    }
+
+    fn step(m: Curve, s: CurveState, a: CurveAct) -> Option<CurveState> {
+        match a {
+            CurveAct.Buy { amount } => {
+                if amount == 0u64 { return .None }
+                let cost = curve_cost(s.sold, amount)
+                if cost > s.atk_quote { return .None }
+                .Some(CurveState {
+                    sold: s.sold + amount, collateral: s.collateral + cost
+                    atk_tokens: s.atk_tokens + amount, atk_quote: s.atk_quote - cost
+                    ..s
+                })
+            }
+            CurveAct.HolderBuy { amount } => {
+                if amount == 0u64 || s.hold_in { return .None }
+                let cost = curve_cost(s.sold, amount)
+                if cost > m.p.victim_funds { return .None }
+                .Some(CurveState {
+                    sold: s.sold + amount, collateral: s.collateral + cost
+                    hold_tokens: s.hold_tokens + amount, hold_in: true
+                    ..s
+                })
+            }
+            CurveAct.Sell { amount } => {
+                if amount == 0u64 || amount > s.atk_tokens || amount > s.sold { return .None }
+                let refund = curve_refund(m, s.sold, amount)
+                // A curve that cannot pay reverts rather than underflowing. The interesting
+                // state is the one where it *can* pay too much, not the one where it cannot pay.
+                if refund > s.collateral { return .None }
+                .Some(CurveState {
+                    sold: s.sold - amount, collateral: s.collateral - refund
+                    atk_tokens: s.atk_tokens - amount, atk_quote: s.atk_quote + refund
+                    ..s
+                })
+            }
+            CurveAct.Graduate => {
+                if s.sold < curve_target(m) { return .None }
+                // The mitigation: graduation is latched, so the sweep happens exactly once.
+                if s.graduated && !m.unlatched_graduation { return .None }
+                .Some(CurveState {
+                    collateral: 0u64, migrations: s.migrations + 1u64, graduated: true, ..s
+                })
+            }
+        }
+    }
+
+    fn check(m: Curve, s: CurveState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, CURVE_COVERED) {
+            // Everything paid in is still owed to someone until it is paid back out along the
+            // curve. Holding less than that means a sell took more than its steps were worth, and
+            // whoever is left holding tokens is the one who cannot get out.
+            // A graduated sale moved its collateral to the pool on purpose, so coverage is only a
+            // question while the curve is still the thing holding the money.
+            if !s.graduated && curve_redeemable(s) > s.collateral {
+                broken.push(verify.FailureId.invariant("collateral_covers_redeemable", .Custom("curve_cannot_pay_holders")))
+            }
+        }
+        if has(m.checks, CURVE_ONCE) {
+            // Every extra migration sweeps whatever the curve has taken in since the last one,
+            // and leaves holders redeeming against a balance that is no longer there.
+            if s.migrations > 1u64 {
+                broken.push(verify.FailureId.invariant("graduate_once", .Custom("sale_migrated_twice")))
+            }
+        }
+    }
+}
+
+impl verify.Named<CurveAct> for Curve {
+    fn action_name(m: Curve, a: CurveAct) -> str {
+        match a {
+            CurveAct.Buy { amount } => "buy"
+            CurveAct.HolderBuy { amount } => "buy"
+            CurveAct.Sell { amount } => "sell"
+            CurveAct.Graduate => "graduate"
+        }
+    }
+}
+
+pub fn curve_act(a: CurveAct) -> ActDesc {
+    match a {
+        CurveAct.Buy { amount } => ActDesc {
+            kind: "buy", actor: "attacker", amount: amount
+            text: "attacker buys $amount up the curve"
+        }
+        CurveAct.HolderBuy { amount } => ActDesc {
+            kind: "buy", actor: "holder", amount: amount
+            text: "an earlier holder buys $amount up the curve"
+        }
+        CurveAct.Sell { amount } => ActDesc {
+            kind: "sell", actor: "attacker", amount: amount
+            text: "attacker sells $amount back down the curve"
+        }
+        CurveAct.Graduate => ActDesc {
+            kind: "graduate", actor: "market", text: "the sale graduates to a pool"
+        }
+    }
+}
+
+pub fn curve_facts(m: Curve, s: CurveState) -> Vec<Fact> {
+    [
+        fact("sold along the curve", s.sold)
+        fact("curve collateral", s.collateral)
+        fact("holders could redeem", curve_redeemable(s))
+        fact("holder tokens", s.hold_tokens)
+        fact("attacker tokens", s.atk_tokens)
+        fact("attacker quote", s.atk_quote)
+        fact("migrations", s.migrations)
+        fact_i("attacker profit", curve_profit(m, s))
+    ]
+}
+
+/// Realised profit: quote in hand against quote at the start. Tokens still held are shown in
+/// the trace as their own fact rather than folded in here, because the invariant and the PoC
+/// both measure the balance, not the position.
+pub fn curve_profit(m: Curve, s: CurveState) -> i64 {
+    s.atk_quote.to_i64() - m.p.attacker_funds.to_i64()
+}

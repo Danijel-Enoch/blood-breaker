@@ -1,0 +1,41 @@
+{
+  "archetype": "bonding",
+  "chain": "evm",
+  "root": "fixtures/evm",
+  "path": "src/CurveFixed.sol",
+  "contract": "CurveFixed",
+  "asset": "BreakerToken",
+  "bug_1": true,
+  "bug_2": false,
+  "check_1": true,
+  "check_2": false,
+  "params": {
+    "attacker_funds": 4,
+    "trade_cap": 3,
+    "dust": 0,
+    "max_depth": 18,
+    "max_states": 60000
+  },
+  "bindings": [
+    {
+      "action": "buy",
+      "call": "buy(uint256)"
+    },
+    {
+      "action": "sell",
+      "call": "sell(uint256)"
+    },
+    {
+      "action": "tokens",
+      "call": "tokens(address)"
+    },
+    {
+      "action": "sold",
+      "call": "sold()"
+    },
+    {
+      "action": "cost",
+      "call": "cost(uint256,uint256)"
+    }
+  ]
+}
