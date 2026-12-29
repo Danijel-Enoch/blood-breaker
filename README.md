@@ -125,6 +125,8 @@ semantics and the invariants; you say which real function plays each role.
 | `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation`, `liquidation_pays_its_cost` |
 | `bonding` | launchpad curve — buy, sell, graduate | `collateral_covers_redeemable`, `graduate_once` |
 | `staking` | liquid staking token — stake, request, claim, report | `rate_only_moves_on_report`, `queue_fully_backed` |
+| `bridge` | vote-then-execute bridge — lock, forge, approve, execute | `backing_holds`, `one_payout_per_request`, `float_goes_to_whoever_is_first` |
+| `oracle` | a price feed and the contract that trusts it — drift, publish, trade | `no_stale_settlement`, `bounded_deviation`, `order_against_the_update` |
 
 Each carries switchable weaknesses. Leave them on to ask *is this reachable at all*; switch one
 off to ask *does my mitigation actually close it*. `breaker archetypes` prints the full list.
@@ -342,6 +344,39 @@ Note that the same pool is clean under the ordering game's sibling test and dirt
 correctly-rounded pool is the reverse: sequencing pays on it, arithmetic does not. **Three games,
 three different answers about the same contract**, which is why they are three checks.
 
+### The same scan, on a bridge and an oracle
+
+Both of these answer the ordering question with no bug switched on at all.
+
+A bridge keeps a float on the destination chain. When it cannot cover every valid claim, the
+ordering **is** the outcome — a bank run in miniature:
+
+```
+$ breaker check bridge.json      # bug_1 and bug_2 both OFF
+  medium   unverified: being sequenced first is worth 3 here
+
+    if bob is sequenced first:     float 0   alice received 0   bob received 3
+    if alice goes first instead:   float 0   alice received 3   bob received 0
+```
+
+Two valid messages, one float, and whoever executes first is made whole. A test holds the other
+direction too: give the bridge a float that covers everybody and the scan must come back empty.
+
+An oracle's is the classic latency arbitrage, and the pair is the publish against the trade:
+
+```
+  medium   unverified: being sequenced first is worth 1 here
+
+    if oracle is sequenced first:    feed 11   worth 11   stale when it traded 0   taken 0
+    if attacker goes first instead:  feed 11   worth 11   stale when it traded 1   taken 1
+```
+
+One detail that took a correction. The asset's price moving is **not** a transaction: nobody
+submits it and no sequencer can place it, so pairing it against a trade reports a race nobody can
+actually sell. Those state changes now carry the reserved actor name `world` and the scan skips
+them — which is what turns the oracle's finding from "the market moved first" into the publish
+against the trade, the one somebody really bids for.
+
 ### Adding a game to a protocol this does not model yet
 
 A bridge, an oracle, a CDP — the extension point is one trait. `Game` asks four things: who an
@@ -392,9 +427,11 @@ result is evidence rather than a guarantee.
   Anything needing more than a constructor reaches `inconclusive`, and you finish the `setUp`
   yourself via `imports`, `setup_extra` and `deploy` in the spec, or with `breaker poc -o`.
 - **No Halmos or Anchor integration**, despite both being useful here.
-- **No PoC for `margin`, `lending` or `staking`.** Reproducing them needs a venue the generator
-  cannot stand up — a live order book and a mark oracle for `margin`, a movable price oracle and an
-  advanceable interest clock for `lending`, a drivable validator report for `staking`. A generated harness standing those up would be asserting against
+- **No PoC for `margin`, `lending`, `staking`, `bridge` or `oracle`.** Reproducing them needs a
+  venue the generator cannot stand up — a live order book and a mark oracle for `margin`, a movable
+  price oracle and an advanceable interest clock for `lending`, a drivable validator report for
+  `staking`, a signing validator set and a second chain for `bridge`, a feed that can be moved and
+  stalled independently of its reader for `oracle`. A generated harness standing those up would be asserting against
   its own mock, so each emits the sequence as a checklist naming what it would need. In practice a
   finding from either can never get past `unverified`: treat it as a lead to chase by hand, never
   as a result. `vault` and `bonding` have PoC generators for their safety findings, and `amm` has
@@ -412,7 +449,9 @@ solana.blood     Anchor IDL and Rust source detectors
 spec.blood       the model spec: archetype bound to a real contract
 engine.blood     bounded exploration and deterministic replay
 amm/vault/clob   the protocol archetypes and their invariants
-game.blood       the ordering scan: what being sequenced first is worth, to whom
+game.blood       the ordering and flash scans: what position in the block is worth
+bridge.blood     vote-then-execute bridge: lock, quorum, pay from a float
+oracle.blood     a price feed and the contract that trusts it
 lending.blood    money market: accrual clock, solvency check, liquidation gate
 bonding.blood    launchpad curve: mint up it, burn down it, graduate once
 staking.blood    liquid staking: pooled assets, issued shares, a withdrawal queue
@@ -428,7 +467,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-59 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+71 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.
