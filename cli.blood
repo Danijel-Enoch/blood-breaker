@@ -54,7 +54,7 @@ usage: breaker <command> [options]
   check <spec.json>             model-check the spec and synthesise an attack sequence
   poc <spec.json>               compile that attack into a runnable Foundry test
   verify <spec.json>            write that test into the project, run forge, and report the verdict
-  audit <path> [spec.json]      scan and check together — the one-shot agent entry point
+  audit <path> [spec.json]      scan, then model-check and prove — the one-shot agent entry point
 
 options:
   --json                        machine-readable output on stdout, nothing else
@@ -102,7 +102,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio 
         out.push("${tools[i]}\n")
     }
     out.push("\n  slither   EVM detectors behind `scan`\n")
-    out.push("  forge     runs the generated PoC, and decides `verify`\n")
+    out.push("  forge     runs the generated PoC, and decides `verify` and `audit`\n")
     out.push("  solc      used by slither and forge, not called directly\n")
     out.push("\nThe model checker, the attack synthesiser and the Solana scanner are built in and\n")
     out.push("need none of these. No Halmos or Anchor integration exists yet.\n")
@@ -154,7 +154,11 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std
     if pos.len() > 1u64 {
         let .Some(spec) = load_spec(pos[1u64]) else { return EXIT_USAGE }
         r.tools_run.push("breaker")
-        r.findings.push(spec.finding(spec.solve()))
+        // The one-shot entry point adjudicates rather than guessing: writing the PoC and letting
+        // forge run it is the only thing between a finding and a hypothesis, so `audit` does it
+        // too. Without forge this degrades to `check`, and `tools_missing` says so.
+        if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
+        r.findings.push(verify_poc(spec, spec.solve()))
     }
     r.sort()
     r.tally()

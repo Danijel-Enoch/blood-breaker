@@ -31,8 +31,9 @@ or tool error.
   was never actually tried. **This is not a negative result.** Finish the harness `setUp` (the
   spec's `imports` / `setup_extra` / `deploy` fields) and run it again.
 - `confidence: "unverified"` — a model found a sequence against the *archetype*, and nothing has
-  checked it against your contract. `breaker check` can only ever produce this. Never report it
-  as a bug; run `breaker verify` to adjudicate, or chase it by hand.
+  checked it against your contract. `breaker check` can only ever produce this, and so does
+  `verify`/`audit` when `forge` is missing — check `tools_missing`. Never report it as a bug; run
+  `breaker verify` to adjudicate, or chase it by hand.
 - `confidence: "high" | "medium" | "low"` — a detector's opinion, unverified. Triage it.
 - `tools_missing` non-empty — something did not run. A short `findings` list does not mean clean.
 - `bound` — present on every model verdict. "No counterexample" is always relative to it.

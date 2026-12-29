@@ -87,7 +87,7 @@ To build without installing: `blood build -o breaker`.
 | Tool | Used for | Without it |
 | --- | --- | --- |
 | `slither` | EVM static detectors | `scan` reports it missing and finds nothing on EVM |
-| `forge` | running the generated PoC | `verify` writes the PoC but cannot decide |
+| `forge` | running the generated PoC | `verify`/`audit` write the PoC but cannot decide |
 | — | model checking, attack synthesis, Solana scanning | built in, always available |
 
 Halmos is **not** wired in. It is a good fit for the per-function half of this problem and an
@@ -104,7 +104,7 @@ breaker scaffold <archetype> <path>   a model spec skeleton to fill in
 breaker check <spec.json>             model-check and synthesise the attack
 breaker poc <spec.json>               compile that attack into a Foundry test
 breaker verify <spec.json>            write the test, run forge, report the verdict
-breaker audit <path> [spec.json]      scan and check together
+breaker audit <path> [spec.json]      scan, then check and verify together
 ```
 
 Flags: `--json`, `--quiet`, `--fail-on <severity>` (default `medium`), `-o <file>`,
@@ -193,7 +193,8 @@ Only `confirmed` is a fact. The last three are all *"ask again properly"*, and t
 distinct because collapsing them into "refuted" is the easiest way for a scanner to lie. Non-confirmed
 PoCs are deleted rather than left failing in your test suite.
 
-`breaker check` can only ever produce the first. Only `breaker verify` adjudicates.
+`breaker check` can only ever produce the first. `breaker verify` and `breaker audit` adjudicate:
+both write the PoC and let `forge` decide.
 
 See `AGENTS.md` for the full protocol.
 
