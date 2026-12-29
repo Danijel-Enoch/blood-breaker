@@ -13,7 +13,7 @@ pub struct Binding {
 
 @derive(std.Json)
 pub struct SpecParams {
-    pub reserve: u64 = 5
+    pub reserve: u64 = 10
     pub fee_bps: u64 = 0
     pub trade_cap: u64 = 3
     pub attacker_funds: u64 = 4
@@ -126,11 +126,15 @@ pub fn archetype_help() -> str {
     out.push("           bug_1  the output quote rounds toward the trader, not the pool\n")
     out.push("           check_1 k_monotonic           reserve product never falls below its start\n")
     out.push("           check_2 reserves_nonzero      neither side of the pool can be emptied\n")
+    out.push("           check_3 order_advantage       GAME: what being sequenced ahead of an honest\n")
+    out.push("                                         trader is worth\n")
     out.push("           actions swap\n\n")
     out.push("margin   order book with a lagging mark\n")
     out.push("           bug_1  the margin check reads the lagging mark while fills settle at the book\n")
     out.push("           check_1 no_bad_debt           no liquidation settles below zero equity\n")
     out.push("           check_2 no_unbacked_position  an open position is never worth less than nothing\n")
+    out.push("           check_3 order_decides_the_loss GAME: whether the protocol's loss depends on\n")
+    out.push("                                         who the sequencer lets in first\n")
     out.push("           actions open, fill, mark, liquidate\n\n")
     out.push("lending  money market — an accrual clock, a solvency check and a liquidation gate\n")
     out.push("           bug_1  the solvency check reads a stale price while the market moves on\n")
@@ -210,6 +214,31 @@ pub fn scaffold(archetype: str, root: str, contract: str) -> Spec {
         ]
     }
     move s
+}
+
+/// The ordering game, where the archetype has one. Separate from `solve` because it answers a
+/// different question — not "can this break" but "is being first worth paying for" — and a
+/// caller that did not ask `check_3` should not pay for the extra walk.
+pub fn Spec.order_game(s: Spec) -> Option<Report> {
+    if !s.check_3 { return .None }
+    let p = s.params.to_params()
+    if s.archetype == "amm" { return .Some(run_amm_order(p, s.bug_1)) }
+    if s.archetype == "margin" { return .Some(run_clob_order(p, s.bug_1)) }
+    .None
+}
+
+/// The ordering result as a finding. Severity is deliberately capped at medium even when the
+/// advantage is large: an ordering game is a cost the protocol imposes, not a break, and filing
+/// it as high would crowd out the findings that are.
+pub fn Spec.order_finding(s: Spec, r: Report) -> Finding {
+    let f = s.finding(r)
+    f.id = "breaker/${s.archetype}.${r.detail}"
+    if r.verdict is Verdict.Violated {
+        f.title = "unverified: being sequenced first is worth ${r.steps[1u64].profit} here"
+    } else {
+        f.title = "no party gains by being sequenced first, within the searched bound"
+    }
+    move f
 }
 
 /// The archetype's verdict, as a finding. A violation carries the whole attack; a proof carries

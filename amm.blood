@@ -1,6 +1,6 @@
 namespace breaker
 
-/// A constant-product pool over bucketed reserves. Two tokens, one attacker, integer maths.
+/// A constant-product pool over bucketed reserves. Two tokens, integer maths.
 /// `k0` is not stored: it is `reserve * reserve` from `Params`, so the state stays four words
 /// and the visited-state map stays small.
 @derive(Copy, Eq, Hash, Show)
@@ -9,12 +9,18 @@ pub struct AmmState {
     pub ry: u64
     pub ax: u64
     pub ay: u64
+    /// An honest trader with one swap to make. Somebody has to be in front of, or behind, for
+    /// there to be an order to argue about.
+    pub vy: u64
+    pub v_in: bool
 }
 
 @derive(Copy, Eq, Show)
 pub enum AmmAct {
     SwapXY { amount: u64 }
     SwapYX { amount: u64 }
+    /// The honest trader's one swap, X into Y, at whatever price the book is at when it lands.
+    TraderXY { amount: u64 }
 }
 
 /// `round_up` is the injected bug: the real quirk behind more than one pool drain is an output
@@ -42,30 +48,42 @@ pub fn amm_quote(amount_in: u64, r_in: u64, r_out: u64, fee_bps: u64, round_up: 
 
 impl verify.Model<AmmState, AmmAct> for Amm {
     fn init(m: Amm, mut out: Vec<AmmState>) {
-        out.push(AmmState { rx: m.p.reserve, ry: m.p.reserve, ax: m.p.attacker_funds, ay: 0u64 })
+        out.push(AmmState {
+            rx: m.p.reserve, ry: m.p.reserve, ax: m.p.attacker_funds, ay: 0u64
+            vy: 0u64, v_in: false
+        })
     }
 
     fn actions(m: Amm, s: AmmState, mut out: Vec<AmmAct>) {
         for n in 1u64..(m.p.trade_cap + 1u64) {
             if n <= s.ax { out.push(AmmAct.SwapXY { amount: n }) }
             if n <= s.ay { out.push(AmmAct.SwapYX { amount: n }) }
+            if !s.v_in && n <= m.p.victim_funds { out.push(AmmAct.TraderXY { amount: n }) }
         }
     }
 
     fn step(m: Amm, s: AmmState, a: AmmAct) -> Option<AmmState> {
         match a {
+            AmmAct.TraderXY { amount } => {
+                if amount == 0u64 || s.v_in || amount > m.p.victim_funds { return .None }
+                let out = amm_quote(amount, s.rx, s.ry, m.p.fee_bps, m.round_up)
+                if out == 0u64 || out > s.ry { return .None }
+                .Some(AmmState {
+                    rx: s.rx + amount, ry: s.ry - out, vy: s.vy + out, v_in: true, ..s
+                })
+            }
             AmmAct.SwapXY { amount } => {
                 if amount == 0u64 || amount > s.ax { return .None }
                 let out = amm_quote(amount, s.rx, s.ry, m.p.fee_bps, m.round_up)
                 // A zero-output or over-the-reserve quote is a revert, not a reachable state.
                 if out == 0u64 || out > s.ry { return .None }
-                .Some(AmmState { rx: s.rx + amount, ry: s.ry - out, ax: s.ax - amount, ay: s.ay + out })
+                .Some(AmmState { rx: s.rx + amount, ry: s.ry - out, ax: s.ax - amount, ay: s.ay + out, ..s })
             }
             AmmAct.SwapYX { amount } => {
                 if amount == 0u64 || amount > s.ay { return .None }
                 let out = amm_quote(amount, s.ry, s.rx, m.p.fee_bps, m.round_up)
                 if out == 0u64 || out > s.rx { return .None }
-                .Some(AmmState { rx: s.rx - out, ry: s.ry + amount, ax: s.ax + out, ay: s.ay - amount })
+                .Some(AmmState { rx: s.rx - out, ry: s.ry + amount, ax: s.ax + out, ay: s.ay - amount, ..s })
             }
         }
     }
@@ -86,6 +104,7 @@ impl verify.Named<AmmAct> for Amm {
         match a {
             AmmAct.SwapXY { amount } => "swap"
             AmmAct.SwapYX { amount } => "swap"
+            AmmAct.TraderXY { amount } => "swap"
         }
     }
 }
@@ -99,6 +118,10 @@ pub fn amm_act(a: AmmAct) -> ActDesc {
         AmmAct.SwapYX { amount } => ActDesc {
             kind: "swap", actor: "attacker", amount: amount, forward: false
             text: "attacker swaps $amount Y -> X"
+        }
+        AmmAct.TraderXY { amount } => ActDesc {
+            kind: "swap", actor: "trader", amount: amount, forward: true
+            text: "an honest trader swaps $amount X -> Y"
         }
     }
 }
@@ -114,6 +137,7 @@ pub fn amm_facts(s: AmmState, p: Params) -> Vec<Fact> {
         fact_i("k - k0", k.to_i64() - k0.to_i64())
         fact("attacker X", s.ax)
         fact("attacker Y", s.ay)
+        fact("trader got Y", s.vy)
     ]
 }
 

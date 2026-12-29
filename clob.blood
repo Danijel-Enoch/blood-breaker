@@ -135,15 +135,18 @@ impl verify.Named<ClobAct> for Clob {
 pub fn clob_act(a: ClobAct) -> ActDesc {
     match a {
         ClobAct.Open { size } => ActDesc {
-            kind: "open", actor: "attacker", amount: size, text: "trader opens $size at the book"
+            kind: "open", actor: "trader", amount: size, text: "trader opens $size at the book"
         }
         ClobAct.Fill { down } => ActDesc {
             kind: "fill", actor: "market", amount: 1u64, forward: !down
             text: if down { "book fills one tick down" } else { "book fills one tick up" }
         }
-        ClobAct.Tick => ActDesc { kind: "mark", actor: "market", text: "mark catches up to the book" }
+        // Three different parties, named as three: the book is other traders, the mark is the
+        // oracle, and the liquidation is a keeper. Calling all of them "market" hides the only
+        // question an ordering analysis can ask, which is who gets in first.
+        ClobAct.Tick => ActDesc { kind: "mark", actor: "oracle", text: "mark catches up to the book" }
         ClobAct.Liquidate => ActDesc {
-            kind: "liquidate", actor: "market", text: "keeper liquidates at the book"
+            kind: "liquidate", actor: "keeper", text: "keeper liquidates at the book"
         }
     }
 }

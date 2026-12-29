@@ -26,7 +26,11 @@ pub fn Preset.from_index(ix: u64) -> Preset {
 @derive(Copy, Eq, Hash, Show)
 pub struct Params {
     /// AMM: starting reserve on both sides. Vault: unused. CLOB: unused.
-    pub reserve: u64 = 5
+    ///
+    /// Ten rather than five because the ordering scan has to be able to see slippage: at a
+    /// reserve of five every quote in the trade range truncates to the same integer, so being
+    /// sequenced first is worth exactly nothing and the game disappears into the rounding.
+    pub reserve: u64 = 10
     /// AMM swap fee in basis points.
     pub fee_bps: u64 = 0
     /// Largest single action size, in buckets.

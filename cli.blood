@@ -166,6 +166,9 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let r = Scan { target: spec.root.clone(), chain: spec.chain.clone() }
     r.tools_run.push("breaker")
     r.findings.push(spec.finding(spec.solve()))
+    // The ordering game is its own finding: same spec, different question.
+    match spec.order_game() { std.Option.Some(g) => r.findings.push(spec.order_finding(g)), _ => {} }
+    r.sort()
     r.tally()
     report_out(r, args)
 }
@@ -182,6 +185,7 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std
         // too. Without forge this degrades to `check`, and `tools_missing` says so.
         if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
         r.findings.push(verify_poc(spec, spec.solve()))
+        match spec.order_game() { std.Option.Some(g) => r.findings.push(spec.order_finding(g)), _ => {} }
     }
     r.sort()
     r.tally()
@@ -214,6 +218,8 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, st
     r.tools_run.push("breaker")
     if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
     r.findings.push(verify_poc(spec, spec.solve()))
+    match spec.order_game() { std.Option.Some(g) => r.findings.push(spec.order_finding(g)), _ => {} }
+    r.sort()
     r.tally()
     report_out(r, args)
 }

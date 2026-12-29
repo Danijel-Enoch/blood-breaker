@@ -1,0 +1,58 @@
+namespace breaker
+
+// The ordering game is not a safety property, so these do not assert `PROVED` or `VIOLATED` on a
+// proof. They assert the thing that makes the scan worth running: that the advantage it finds is
+// real, is attributed to the right party, and is zero when there is nothing to win.
+
+test "an honest trader's swap is worth front-running on a constant-product pool" {
+    let e = order_scan<Amm, AmmState, AmmAct>(
+        Amm { p: Params {}, round_up: false, checks: 0u8 }, 20_000u64, 6u64
+    )
+    assert e.found
+    // Going first is worth something to the attacker, in pool units.
+    assert e.gain > 0i64
+    assert e.first.actor == "attacker"
+    assert e.second.actor == "trader"
+}
+
+// The sandwich is a property of the curve, not of the planted rounding bug: a pool that quotes
+// perfectly still pays for priority, which is exactly why "fix the rounding" does not fix MEV.
+test "the ordering advantage survives a pool with no rounding bug at all" {
+    let honest = order_scan<Amm, AmmState, AmmAct>(
+        Amm { p: Params {}, round_up: false, checks: 0u8 }, 20_000u64, 6u64
+    )
+    let buggy = order_scan<Amm, AmmState, AmmAct>(
+        Amm { p: Params {}, round_up: true, checks: 0u8 }, 20_000u64, 6u64
+    )
+    assert honest.found
+    assert buggy.found
+    assert honest.gain > 0i64
+}
+
+test "a margin book's loss depends on whether the mark or the keeper lands first" {
+    let e = order_scan<Clob, ClobState, ClobAct>(
+        Clob { p: Params {}, stale_margin: true, checks: 0u8 }, 20_000u64, 8u64
+    )
+    assert e.found
+    assert e.gain > 0i64
+    // The party that gains is one of the two acting for the protocol, not the trader: what is
+    // being decided is whose loss it is.
+    assert e.first.actor == "oracle" || e.first.actor == "keeper"
+}
+
+test "a margin book whose mark cannot lag has no ordering to sell" {
+    // With the margin check reading the book it is settling at, there is no gap for an ordering
+    // to open, and the scan must come back empty rather than inventing a game.
+    let e = order_scan<Clob, ClobState, ClobAct>(
+        Clob { p: Params {}, stale_margin: false, checks: 0u8 }, 20_000u64, 8u64
+    )
+    assert !e.found
+    assert e.gain == 0i64
+}
+
+test "an empty ordering result reports as proved, never as a silent pass" {
+    let none = order_report(OrderEdge { states: 42u64 }, AMM_ORDER)
+    assert none.verdict is Verdict.Proved
+    assert none.states == 42u64
+    assert none.steps.len() == 0u64
+}

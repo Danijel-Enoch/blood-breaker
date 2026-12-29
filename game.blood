@@ -1,0 +1,230 @@
+namespace breaker
+
+// The order-advantage scan.
+//
+// Every invariant elsewhere in this tool asks a question about *a* state. This asks a question
+// about two futures of the same state: if actor A's transaction and actor B's transaction are
+// both pending, does it matter which one the sequencer lets in first?
+//
+// Where it matters, somebody will pay to be first, and that payment is a real cost the protocol
+// imposes on its users whether or not a single line of it is wrong. No static detector can see
+// this, and neither can a safety invariant: both orderings are perfectly legal states.
+
+/// What the ordering scan needs from an archetype on top of `verify.Model`: who an action belongs
+/// to, what that party is trying to maximise, and how to tabulate a state.
+///
+/// `payoff_of` is deliberately per-actor and per-archetype. A trader is maximising their own
+/// balance; a keeper or an oracle is acting for the protocol and is "paid" in losses avoided.
+/// Both answer the same question — am I better off going first — and the sign convention makes
+/// them comparable.
+pub trait Game<S, A> {
+    fn desc_of(m: Self, a: A) -> ActDesc
+    fn payoff_of(m: Self, s: S, actor: str) -> i64
+    fn facts_of(m: Self, s: S) -> Vec<Fact>
+    /// Runs whatever the protocol itself would do next, so payoffs are compared once the dust has
+    /// settled rather than mid-flight.
+    ///
+    /// Without this the scan can only see games that pay out within two transactions. A margin
+    /// book's does not: a fill moves the book, a mark catches up, and the loss only becomes real
+    /// on the liquidation after that. Measured immediately, both orderings look identical and the
+    /// game disappears.
+    fn settle_of(m: Self, s: S) -> S
+}
+
+/// One ordering worth paying for.
+pub struct OrderEdge {
+    pub found: bool = false
+    /// How much better off `first`'s actor is by being sequenced ahead of `second`.
+    pub gain: i64 = 0
+    pub before: Vec<Fact> = []
+    pub first: ActDesc = ActDesc { kind: "", actor: "", text: "" }
+    pub second: ActDesc = ActDesc { kind: "", actor: "", text: "" }
+    /// The state the pair was found in, replayed in the losing order so the two are comparable.
+    pub if_first: Vec<Fact> = []
+    pub if_second: Vec<Fact> = []
+    pub states: u64 = 0
+}
+
+/// Reachable states, breadth first, to the given caps. A deliberately separate walk from the
+/// safety search: the ordering question is shallow — it is about two pending transactions, not a
+/// long sequence — so it is cheaper to re-walk than to carry pairs through the main exploration.
+priv fn reachable<M: verify.Model<S, A>, S: std.Copy + std.Eq + std.Hash, A: std.Copy>(
+    m: M, max_states: u64, max_depth: u64
+) -> Vec<S> {
+    let seen: std.Set<S> = std.Set.new()
+    let out: Vec<S> = []
+    let frontier: Vec<S> = []
+    verify.Model.init(m, mut frontier)
+    for i in 0u64..frontier.len() {
+        seen.insert(frontier[i].clone())
+        out.push(frontier[i].clone())
+    }
+    let depth = 0u64
+    while depth < max_depth && frontier.len() > 0u64 && out.len() < max_states {
+        let next: Vec<S> = []
+        for i in 0u64..frontier.len() {
+            let acts: Vec<A> = []
+            verify.Model.actions(m, frontier[i], mut acts)
+            for j in 0u64..acts.len() {
+                let .Some(s2) = verify.Model.step(m, frontier[i], acts[j]) else { continue }
+                if seen.contains(s2) { continue }
+                seen.insert(s2.clone())
+                out.push(s2.clone())
+                next.push(s2.clone())
+                if out.len() >= max_states { break }
+            }
+            if out.len() >= max_states { break }
+        }
+        frontier = move next
+        depth = depth + 1u64
+    }
+    move out
+}
+
+/// Searches the reachable set for the pair of pending transactions whose ordering is worth the
+/// most to whoever goes first.
+///
+/// Reports the largest advantage rather than the shallowest. A counterexample wants to be short
+/// because someone has to reproduce it; an ordering advantage wants to be large, because the
+/// number is the answer — it is what priority is worth here, in the protocol's own units.
+pub fn order_scan<M: verify.Model<S, A> + Game<S, A>, S: std.Copy + std.Eq + std.Hash, A: std.Copy>(
+    m: M, max_states: u64, max_depth: u64
+) -> OrderEdge {
+    let states = reachable<M, S, A>(m, max_states, max_depth)
+    let best = OrderEdge { states: states.len() }
+    for i in 0u64..states.len() {
+        let s = states[i]
+        let acts: Vec<A> = []
+        verify.Model.actions(m, s, mut acts)
+        for a in 0u64..acts.len() {
+            for b in 0u64..acts.len() {
+                if a == b { continue }
+                let da = Game.desc_of(m, acts[a])
+                let db = Game.desc_of(m, acts[b])
+                // Only a pair of *different* parties is a race. One actor's own two options are
+                // a choice they make, not an ordering anyone can sell them.
+                if da.actor == db.actor { continue }
+                let .Some(ab1) = verify.Model.step(m, s, acts[a]) else { continue }
+                let .Some(ba1) = verify.Model.step(m, s, acts[b]) else { continue }
+                // Each ordering runs as far as it can. If going second means not going at all,
+                // that is the sharpest ordering advantage there is rather than a reason to skip
+                // the pair — the other party's transaction took the option away — and it cuts
+                // both ways, so both sides stop where they stop.
+                let winning = match verify.Model.step(m, ab1, acts[b]) {
+                    std.Option.Some(s2) => s2
+                    _ => ab1.clone()
+                }
+                let losing = match verify.Model.step(m, ba1, acts[a]) {
+                    std.Option.Some(s2) => s2
+                    _ => ba1.clone()
+                }
+                let won = Game.settle_of(m, winning)
+                let lost = Game.settle_of(m, losing)
+                let gain = Game.payoff_of(m, won, da.actor) - Game.payoff_of(m, lost, da.actor)
+                if gain > best.gain {
+                    best = OrderEdge {
+                        found: true, gain: gain
+                        before: Game.facts_of(m, s)
+                        first: da, second: db
+                        if_first: Game.facts_of(m, won)
+                        if_second: Game.facts_of(m, lost)
+                        states: states.len()
+                    }
+                }
+            }
+        }
+    }
+    move best
+}
+
+/// The ordering result as a `Report`, so it renders and reports through the same path as every
+/// other finding. Three steps: the state both orderings start from, then the pair in the order
+/// that pays.
+pub fn order_report(e: OrderEdge, label: str) -> Report {
+    if !e.found {
+        return Report {
+            verdict: Verdict.Proved
+            detail: "no ordering of two parties' pending transactions pays either of them"
+            states: e.states, edges: 0u64, depth: 2u32, steps: []
+        }
+    }
+    // Not a sequence: two alternative futures of the same state, rendered one after the other so
+    // the numbers can be read side by side. Labelling them as ordinary steps would suggest the
+    // second follows the first, which is the one thing that is not true here.
+    let steps: Vec<ReplayStep> = [
+        ReplayStep {
+            act: ActDesc {
+                kind: "init", actor: ""
+                text: "both pending: ${e.first.text}, and ${e.second.text}"
+            }
+            facts: e.before.clone(), broken: "", profit: 0i64
+        }
+        ReplayStep {
+            act: ActDesc {
+                kind: e.first.kind.clone(), actor: e.first.actor.clone()
+                text: "if ${e.first.actor} is sequenced first, once settled"
+            }
+            facts: e.if_first.clone(), broken: "", profit: e.gain
+        }
+        ReplayStep {
+            act: ActDesc {
+                kind: e.second.kind.clone(), actor: e.second.actor.clone()
+                text: "if ${e.second.actor} goes first instead, once settled"
+            }
+            facts: e.if_second.clone(), broken: label.clone(), profit: 0i64
+        }
+    ]
+    Report {
+        verdict: Verdict.Violated, detail: label.clone()
+        states: e.states, edges: 0u64, depth: 2u32, steps: move steps
+    }
+}
+
+// --- the archetypes that have an ordering game -----------------------------------------
+
+impl Game<AmmState, AmmAct> for Amm {
+    fn desc_of(m: Amm, a: AmmAct) -> ActDesc { amm_act(a) }
+    fn facts_of(m: Amm, s: AmmState) -> Vec<Fact> { amm_facts(s, m.p) }
+    /// A swap settles itself: the tokens are in the trader's hands when the call returns.
+    fn settle_of(m: Amm, s: AmmState) -> AmmState { s.clone() }
+    fn payoff_of(m: Amm, s: AmmState, actor: str) -> i64 {
+        // The honest trader is measured in what they received, the attacker in what they hold.
+        // Both sides of a sandwich are then visible in the same units.
+        if actor == "trader" { return s.vy.to_i64() }
+        amm_profit(s, m.p)
+    }
+}
+
+impl Game<ClobState, ClobAct> for Clob {
+    fn desc_of(m: Clob, a: ClobAct) -> ActDesc { clob_act(a) }
+    fn facts_of(m: Clob, s: ClobState) -> Vec<Fact> { clob_facts(m, s) }
+    /// A keeper closes whatever the ordering left liquidatable. The loss is not a loss until
+    /// somebody settles the position, and which ordering produced the bigger one is the question.
+    fn settle_of(m: Clob, s: ClobState) -> ClobState {
+        if !clob_liquidatable(m, s) { return s.clone() }
+        match verify.Model.step(m, s, ClobAct.Liquidate) {
+            std.Option.Some(x) => x
+            _ => s.clone()
+        }
+    }
+    fn payoff_of(m: Clob, s: ClobState, actor: str) -> i64 {
+        // A trader is paid in equity. The oracle and the keeper are acting for the protocol, so
+        // they are paid in losses avoided — which is what makes "better off going first"
+        // meaningful for a party that collects nothing.
+        if actor == "trader" { return clob_equity(m, s, s.book) }
+        0i64 - s.bad_debt.to_i64()
+    }
+}
+
+pub const AMM_ORDER: str = "order_advantage"
+pub const CLOB_ORDER: str = "order_decides_the_loss"
+
+pub fn run_amm_order(p: Params, round_up: bool) -> Report {
+    let m = Amm { p: p, round_up: round_up, checks: 0u8 }
+    order_report(order_scan<Amm, AmmState, AmmAct>(m, p.max_states, p.max_depth), AMM_ORDER)
+}
+
+pub fn run_clob_order(p: Params, stale_margin: bool) -> Report {
+    let m = Clob { p: p, stale_margin: stale_margin, checks: 0u8 }
+    order_report(order_scan<Clob, ClobState, ClobAct>(m, p.max_states, p.max_depth), CLOB_ORDER)
+}

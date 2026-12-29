@@ -120,8 +120,8 @@ semantics and the invariants; you say which real function plays each role.
 | Archetype | Models | Invariants |
 | --- | --- | --- |
 | `vault` | ERC-4626 share ledger — deposit, redeem, donate | `no_honest_loss`, `no_attacker_profit` |
-| `amm` | constant-product pool — swap | `k_monotonic`, `reserves_nonzero` |
-| `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position` |
+| `amm` | constant-product pool — swap, honest trader | `k_monotonic`, `reserves_nonzero`, `order_advantage` |
+| `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position`, `order_decides_the_loss` |
 | `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation`, `liquidation_pays_its_cost` |
 | `bonding` | launchpad curve — buy, sell, graduate | `collateral_covers_redeemable`, `graduate_once` |
 | `staking` | liquid staking token — stake, request, claim, report | `rate_only_moves_on_report`, `queue_fully_backed` |
@@ -234,6 +234,45 @@ position reaches insolvency without having passed through a state where clearing
 model carries the witness (`had_window`) in its state, so the search answers it directly: not "a
 liquidator declined" but "a liquidator was never offered the job".
 
+### Order advantage: what being first is worth
+
+The second game is sequencing. For every reachable state, `check_3` on `amm` and `margin` takes
+each pair of pending transactions belonging to **different parties**, runs both orderings to
+settlement, and measures what the first mover gained:
+
+```
+$ breaker check pool.json            # bug_1 OFF: a pool that quotes perfectly
+  medium   unverified: being sequenced first is worth 1 here
+
+    0. both pending: attacker swaps 3 X -> Y, and an honest trader swaps 2 X -> Y
+    1. if attacker is sequenced first, once settled    attacker Y 2   trader got Y 1
+    2. if trader goes first instead, once settled      attacker Y 1   trader got Y 1
+```
+
+Note the bug is switched **off**. A constant-product pool with a flawless quote still pays for
+priority, because the price depends on who lands first — which is why "fix the rounding" does not
+fix MEV, and why a safety invariant can never find this: both orderings are perfectly legal.
+
+On `margin` the same scan measures the protocol's own loss rather than a trader's gain:
+
+```
+  medium   unverified: being sequenced first is worth 2 here   breaker/margin.order_decides_the_loss
+
+    1. if oracle is sequenced first, once settled     bad debt 0
+    2. if market goes first instead, once settled     bad debt 2
+```
+
+Whoever orders the block chooses whether this position costs the protocol nothing or two. Parties
+acting for the protocol — a keeper, an oracle — are "paid" in losses avoided, which is what makes
+*better off going first* meaningful for a party that collects nothing.
+
+Two details the scan gets right and a naive version would not. **Pre-emption counts**: if going
+second means the other party's transaction removed your option entirely, that is the sharpest
+ordering advantage there is, not a pair to skip — and it cuts both ways. And **payoffs are
+measured after settlement**: a margin book's game needs three steps (a fill moves the book, the
+mark catches up, the loss becomes real on liquidation), so measured immediately both orderings
+look identical and the game vanishes.
+
 The incentive questions each archetype poses are listed by `breaker archetypes` as `check_3`.
 Where an archetype has no `check_3`, the game has not been modelled yet — not that there isn't one.
 
@@ -295,6 +334,7 @@ solana.blood     Anchor IDL and Rust source detectors
 spec.blood       the model spec: archetype bound to a real contract
 engine.blood     bounded exploration and deterministic replay
 amm/vault/clob   the protocol archetypes and their invariants
+game.blood       the ordering scan: what being sequenced first is worth, to whom
 lending.blood    money market: accrual clock, solvency check, liquidation gate
 bonding.blood    launchpad curve: mint up it, burn down it, graduate once
 staking.blood    liquid staking: pooled assets, issued shares, a withdrawal queue
@@ -310,7 +350,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-53 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+58 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.
