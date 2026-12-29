@@ -25,6 +25,27 @@ priv fn option(args: Vec<str>, name: str, fallback: str) -> str {
     fallback.clone()
 }
 
+/// A positive `u64` flag, or `fallback` when it is absent.
+///
+/// A malformed or zero bound is refused rather than quietly defaulted: `--max-depth 0` explores
+/// nothing, every invariant holds vacuously, and the run reports `PROVED` — a clean bill of
+/// health handed out for free. That is the one failure mode this tool must never have.
+priv fn bound_option(args: Vec<str>, name: str, fallback: u64) -> Option<u64> needs { std.sys.Stdio } {
+    let raw = option(args, name, "")
+    if raw.len() == 0u64 { return .Some(fallback) }
+    // Malformed and overflowed collapse to the same thing: not a bound this search can use.
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else {
+        std.sys.Stdio.eprintln("breaker: $name wants a positive whole number, not `$raw`")
+        return .None
+    }
+    if n == 0u64 {
+        std.sys.Stdio.eprintln("breaker: $name must be at least 1 — a zero bound explores nothing and would report PROVED")
+        return .None
+    }
+    .Some(n)
+}
+
 /// Positional arguments, in order, skipping flags and their values.
 priv fn operands(args: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
@@ -62,6 +83,8 @@ options:
   --contract <name>             contract name for scaffold
   -o <file>                     write output to a file instead of stdout
   --fail-on <severity>          exit 1 at or above this severity (default: medium)
+  --max-depth <n>               longest attack sequence to search for (overrides the spec)
+  --max-states <n>              how many states to explore before reporting BOUND HIT
 
 exit: 0 nothing at or above --fail-on, 1 something found, 2 usage or tool error
 "
@@ -139,7 +162,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("breaker check: want a spec file — make one with `breaker scaffold`")
         return EXIT_USAGE
     }
-    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let .Some(spec) = load_spec(pos[0u64], args) else { return EXIT_USAGE }
     let r = Scan { target: spec.root.clone(), chain: spec.chain.clone() }
     r.tools_run.push("breaker")
     r.findings.push(spec.finding(spec.solve()))
@@ -152,7 +175,7 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std
     let target = if pos.len() > 0u64 { pos[0u64].clone() } else { "." }
     let r = scan_project(target, !flag(args, "--no-slither"))
     if pos.len() > 1u64 {
-        let .Some(spec) = load_spec(pos[1u64]) else { return EXIT_USAGE }
+        let .Some(spec) = load_spec(pos[1u64], args) else { return EXIT_USAGE }
         r.tools_run.push("breaker")
         // The one-shot entry point adjudicates rather than guessing: writing the PoC and letting
         // forge run it is the only thing between a finding and a hypothesis, so `audit` does it
@@ -171,7 +194,7 @@ priv fn cmd_poc(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("breaker poc: want a spec file")
         return EXIT_USAGE
     }
-    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let .Some(spec) = load_spec(pos[0u64], args) else { return EXIT_USAGE }
     let report = spec.solve()
     if !(report.verdict is Verdict.Violated) {
         std.sys.Stdio.eprintln("breaker poc: no counterexample to compile — the model held inside its bound")
@@ -186,7 +209,7 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, st
         std.sys.Stdio.eprintln("breaker verify: want a spec file")
         return EXIT_USAGE
     }
-    let .Some(spec) = load_spec(pos[0u64]) else { return EXIT_USAGE }
+    let .Some(spec) = load_spec(pos[0u64], args) else { return EXIT_USAGE }
     let r = Scan { target: spec.root.clone(), chain: spec.chain.clone() }
     r.tools_run.push("breaker")
     if have("forge") { r.tools_run.push("forge") } else { r.tools_missing.push("forge") }
@@ -195,7 +218,7 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, st
     report_out(r, args)
 }
 
-priv fn load_spec(path: str) -> Option<Spec> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_spec(path: str, args: Vec<str>) -> Option<Spec> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(text) = read_file(path) else {
         std.sys.Stdio.eprintln("breaker: cannot read spec `$path`")
         return .None
@@ -204,6 +227,13 @@ priv fn load_spec(path: str) -> Option<Spec> needs { std.sys.Fs, std.sys.Stdio }
         std.sys.Stdio.eprintln("breaker: `$path` is not a valid model spec")
         return .None
     }
+    // The search bound is the one thing worth changing without editing the spec file: widening it
+    // is how you ask for a longer attack sequence. Every command that takes a spec comes through
+    // here, so the two flags work the same everywhere.
+    let .Some(depth) = bound_option(args, "--max-depth", spec.params.max_depth) else { return .None }
+    let .Some(states) = bound_option(args, "--max-states", spec.params.max_states) else { return .None }
+    spec.params.max_depth = depth
+    spec.params.max_states = states
     .Some(move spec)
 }
 

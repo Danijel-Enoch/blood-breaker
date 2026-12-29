@@ -66,3 +66,36 @@ test "`audit` carries forge's verdict, not the model's" {
         assert fixed == EXIT_CLEAN
     }
 }
+
+// The search bound is the one knob worth turning from the command line: widening it is how you
+// ask for a longer attack sequence than the spec's own 18 actions.
+test "`--max-depth` and `--max-states` override the spec's own bound" {
+    provide { std.sys.Host } {
+        let .Some(base) = load_spec("fixtures/evm/vault.model.json", []) else { assert false; return }
+        assert base.params.max_depth == 18u64
+        assert base.params.max_states == 60_000u64
+
+        let .Some(wider) = load_spec("fixtures/evm/vault.model.json", [
+            "--max-depth", "24", "--max-states", "200000"
+        ]) else { assert false; return }
+        assert wider.params.max_depth == 24u64
+        assert wider.params.max_states == 200_000u64
+        // Everything else still comes from the file.
+        assert wider.contract == base.contract
+        assert wider.bindings.len() == base.bindings.len()
+    }
+}
+
+test "a bound that would explore nothing is refused, never defaulted" {
+    provide { std.sys.Host } {
+        // A zero bound explores nothing, so every invariant holds vacuously and the run reports
+        // PROVED — a clean bill of health for free. Falling back to the default here would hide
+        // the typo that asked for it.
+        let zero = load_spec("fixtures/evm/vault.model.json", ["--max-depth", "0"])
+        assert !(zero is std.Option.Some)
+        let words = load_spec("fixtures/evm/vault.model.json", ["--max-states", "lots"])
+        assert !(words is std.Option.Some)
+        // And a spec that parses is still accepted when the flags are absent.
+        assert load_spec("fixtures/evm/vault.model.json", []) is std.Option.Some
+    }
+}

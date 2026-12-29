@@ -21,6 +21,11 @@ breaker verify spec.json --json                 # 3. forge decides
 Read the exit code before parsing: `0` nothing at or above `--fail-on`, `1` findings, `2` usage
 or tool error.
 
+On `BOUND HIT`, widen the box rather than reading it as clean: `--max-depth <n>` and
+`--max-states <n>` work on every command that takes a spec and override the spec's own `params`.
+A bound of `0` or a non-number exits `2` instead of falling back, because a zero-depth search
+reports `PROVED` from an empty state space.
+
 ## Reading a finding
 
 - `confidence: "confirmed"` — `forge` replayed the sequence against the real contract and the

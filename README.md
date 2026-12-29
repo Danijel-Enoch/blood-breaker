@@ -108,7 +108,7 @@ breaker audit <path> [spec.json]      scan, then check and verify together
 ```
 
 Flags: `--json`, `--quiet`, `--fail-on <severity>` (default `medium`), `-o <file>`,
-`--root`, `--contract`, `--no-slither`.
+`--root`, `--contract`, `--no-slither`, `--max-depth <n>`, `--max-states <n>`.
 
 Exit codes: **0** nothing at or above `--fail-on`, **1** something found, **2** usage or tool error.
 
@@ -208,6 +208,21 @@ the size of that box next to the verdict, and uses three words rather than two:
   it proves nothing.
 - `BOUND HIT` — the search stopped before closing the space. Neither proved nor broken, and it is
   reported as its own verdict rather than quietly rounded down to "clean".
+
+`--max-depth <n>` and `--max-states <n>` resize that box from the command line, on every command
+that takes a spec — widening it is how you ask for a longer attack sequence than the spec's own
+18 actions:
+
+```sh
+breaker verify spec.json --max-depth 24 --max-states 200000
+breaker check  spec.json --max-depth 2     # too shallow for the fixture's 3-action attack
+  info     search hit its bound before closing the state space
+```
+
+A bound of `0`, or one that is not a number, is refused with exit 2 rather than defaulted. A
+zero-depth search explores nothing, so every invariant holds vacuously and the run would report
+`PROVED` — a clean bill of health handed out for free, which is the one failure mode this tool
+must not have.
 
 The models are quantised on purpose: two or three actors, capped balances, small discrete
 amounts. That is what makes exhaustive search finish in milliseconds, and it is also why a clean
