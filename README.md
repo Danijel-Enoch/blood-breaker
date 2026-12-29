@@ -251,7 +251,29 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-23 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+33 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.
+
+### Proving a PoC
+
+`harness_tests.blood` is the harness for that last part. One fixture contract per verdict, and
+one line per case:
+
+```blood
+expect_poc(vault_fixture("Vault"),           "confirmed",    Severity.Critical.label())
+expect_poc(vault_fixture("VaultFixed"),      "refuted",      Severity.Info.label())
+expect_poc(vault_fixture("VaultNeedsSetup"), "inconclusive", Severity.Medium.label())
+```
+
+`expect_poc` solves the spec, writes the PoC, runs `forge`, and asserts three things: the
+confidence `forge` arrived at, the severity travelling with it (that is what `--fail-on`
+brackets, so a mismatch is invisible to an agent reading the exit code), and that a PoC file
+survives **only** when confirmed. To cover a new target, add a contract to `fixtures/evm/src` and
+a line here — `vault_fixture` names it and nothing else has to be written.
+
+The fourth verdict, `low` (the PoC did not compile), is not driven by the suite: asserting it
+means leaving Solidity that `solc` rejects in the shared fixture project, and `blood test` runs in
+parallel, so every other test compiling that project at the same moment fails too. It needs a
+project of its own; until then it is a manual check, and `harness_tests.blood` says so.

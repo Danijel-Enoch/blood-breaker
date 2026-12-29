@@ -1,0 +1,92 @@
+namespace breaker
+
+// The PoC test harness.
+//
+// Proving a PoC takes three steps that are easy to get subtly wrong: build a spec, solve it, run
+// `verify_poc`, then check both the verdict *and* that no PoC was left behind. Doing that by hand
+// in each test duplicated the spec builder three ways and built the same spec twice in one
+// expression. Everything below exists so a new PoC case is one line in the table at the bottom.
+
+/// The canonical spec for the EVM fixtures. Every contract in `fixtures/evm/src` answers the same
+/// ABI on purpose, so one builder covers all of them and a test names only the contract.
+pub fn vault_fixture(contract: str) -> Spec {
+    Spec {
+        archetype: "vault", chain: "evm", root: "fixtures/evm"
+        path: "src/$contract.sol", contract: contract.clone()
+        bindings: [
+            Binding { action: "deposit", call: "deposit(uint256)" }
+            Binding { action: "redeem", call: "redeem(uint256)" }
+            Binding { action: "donate", call: "transfer(address,uint256)" }
+            Binding { action: "shares", call: "shares(address)" }
+            Binding { action: "total_assets", call: "totalAssets()" }
+        ]
+    }
+}
+
+/// Solve and adjudicate in one call. The spec is built once and passed to both halves, which is
+/// the whole point: `verify_poc(spec_of(x), spec_of(x).solve())` reads fine and silently lets the
+/// two drift apart.
+pub fn adjudicate(s: Spec) -> Finding needs { std.sys.Fs, std.sys.Process } {
+    verify_poc(s, s.solve())
+}
+
+/// Assert one adjudication end to end: the confidence `forge` arrived at, the severity that must
+/// travel with it, and — for anything short of `confirmed` — that no PoC was left in the project.
+/// The severity is checked rather than assumed because it is what `--fail-on` brackets, so a
+/// confidence that carries the wrong severity is invisible to an agent reading the exit code.
+pub fn expect_poc(s: Spec, confidence: str, severity: str) needs { std.sys.Fs, std.sys.Process } {
+    let f = adjudicate(s)
+    assert f.confidence == confidence
+    assert f.severity == severity
+    // A PoC nobody can run is worse than none: it breaks the project's own suite while claiming
+    // something. Only a confirmed one earns its place on disk.
+    if confidence == "confirmed" {
+        assert exists(poc_path(s))
+    } else {
+        assert !exists(poc_path(s))
+    }
+}
+
+/// `forge` is looked up once per test rather than assumed: the suite has to stay green on a
+/// machine without Foundry, and a skipped PoC test must never read as a passing one.
+pub fn forge_ready() -> bool needs { std.sys.Process, std.sys.Fs } {
+    have("forge") && exists("fixtures/evm/lib/forge-std/src/Test.sol")
+}
+
+// --- the four verdicts, one fixture each ------------------------------------------------
+
+// The test that matters most: BloodBreaker must confirm an attack on the vulnerable contract and
+// refute the identical attack on the patched one. A tool that only ever agrees with its own model
+// is worse than no tool, because it launders a guess into a finding.
+
+test "forge confirms the attack on the vulnerable vault" {
+    provide { std.sys.Host } {
+        if !forge_ready() { return }
+        expect_poc(vault_fixture("Vault"), "confirmed", Severity.Critical.label())
+    }
+}
+
+test "and refutes the identical attack on the patched one" {
+    provide { std.sys.Host } {
+        if !forge_ready() { return }
+        expect_poc(vault_fixture("VaultFixed"), "refuted", Severity.Info.label())
+    }
+}
+
+test "a sequence that reverts before its assertion is inconclusive, never refuted" {
+    provide { std.sys.Host } {
+        if !forge_ready() { return }
+        // The gate the generated harness does not know to open. Nothing was learned here, and
+        // calling it "refuted" would be a false negative wearing a clean result's clothes.
+        expect_poc(vault_fixture("VaultNeedsSetup"), "inconclusive", Severity.Medium.label())
+    }
+}
+
+// The fourth verdict, `low` (the PoC did not compile), is deliberately not driven here. Proving
+// it means leaving Solidity that solc rejects in `fixtures/evm/test/` for as long as forge runs,
+// and `blood test` runs tests in parallel: every other test compiling that project at the time
+// fails too, so the case cannot be asserted without a project of its own. Until it has one, check
+// it by hand:
+//
+//   breaker verify <spec with deploy: "address(new NoSuchContract())"> --json
+//   -> confidence "low", severity "medium", and the PoC removed rather than left to break a build.

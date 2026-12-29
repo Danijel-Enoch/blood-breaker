@@ -1,75 +1,7 @@
 namespace breaker
 
-// The one test that matters most: BloodBreaker must confirm an attack on the vulnerable contract
-// and refute the identical attack on the patched one. A tool that only ever agrees with its own
-// model is worse than no tool, because it launders a guess into a finding.
-
-priv fn fixture_spec(contract: str, path: str) -> Spec {
-    Spec {
-        archetype: "vault", chain: "evm", root: "fixtures/evm"
-        path: path.clone(), contract: contract.clone()
-        bindings: [
-            Binding { action: "deposit", call: "deposit(uint256)" }
-            Binding { action: "redeem", call: "redeem(uint256)" }
-            Binding { action: "shares", call: "shares(address)" }
-            Binding { action: "total_assets", call: "totalAssets()" }
-        ]
-    }
-}
-
-test "forge confirms the attack on the vulnerable vault and refutes it on the patched one" {
-    provide { std.sys.Host } {
-        if !have("forge") { return }
-
-        let broken = verify_poc(fixture_spec("Vault", "src/Vault.sol"), fixture_spec("Vault", "src/Vault.sol").solve())
-        assert broken.confidence == "confirmed"
-        assert broken.severity == Severity.Critical.label()
-
-        let fixed = verify_poc(fixture_spec("VaultFixed", "src/VaultFixed.sol"), fixture_spec("VaultFixed", "src/VaultFixed.sol").solve())
-        assert fixed.confidence == "refuted"
-        assert fixed.severity == Severity.Info.label()
-    }
-}
-
-// A PoC that compiles, runs, and reverts before its assertion has proved nothing. Calling that
-// "refuted" is a false negative wearing a clean result's clothes, and it is the easiest way for
-// this tool to mislead someone. StakeDAO's RewardVault reaches that path honestly: the vault must
-// be registered with its ProtocolController before a deposit will go through, which the generated
-// harness does not do.
-priv const SD: str = "/Users/user/git-workspace/audits/stakedao/onchain/ethereum/stakingv2"
-
-test "a sequence that reverts before its assertion is inconclusive, never refuted" {
-    provide { std.sys.Host } {
-        if !have("forge") { return }
-        if !exists("$SD/foundry.toml") { return }
-
-        let s = Spec {
-            archetype: "vault", chain: "evm", root: SD
-            path: "src/RewardVault.sol", contract: "RewardVault"
-            imports: [
-                "import {RewardVault} from \"../src/RewardVault.sol\";"
-                "import {ProtocolController} from \"../src/ProtocolController.sol\";"
-                "import {Accountant} from \"../src/Accountant.sol\";"
-                "import {IStrategy} from \"../src/interfaces/IStrategy.sol\";"
-            ]
-            setup_extra: [
-                "ProtocolController controller = new ProtocolController(address(this));"
-                "Accountant accountant = new Accountant(address(this), address(controller), address(asset), bytes4(0x01020304));"
-            ]
-            deploy: "address(new RewardVault(bytes4(0x01020304), address(controller), address(accountant), IStrategy.HarvestPolicy.CHECKPOINT))"
-            bindings: [
-                Binding { action: "deposit", call: "deposit(uint256,address)" }
-                Binding { action: "redeem", call: "redeem(uint256,address,address)" }
-                Binding { action: "shares", call: "balanceOf(address)" }
-            ]
-        }
-        let f = verify_poc(s, s.solve())
-        assert f.confidence == "inconclusive"
-        assert f.confidence != "refuted"
-        // And it must not leave a failing test behind in someone else's repo.
-        assert !exists(poc_path(s))
-    }
-}
+// How a binding becomes a call. The adjudication tests themselves live in `harness_tests.blood`,
+// which drives the four verdicts off one fixture each.
 
 test "the binding's own signature decides the call arity" {
     assert arity("deposit(uint256)") == 1u64
@@ -80,3 +12,16 @@ test "the binding's own signature decides the call arity" {
     assert vault_call("deposit(uint256,address)", "1", "attacker") == "deposit(1, attacker)"
     assert vault_call("redeem(uint256,address,address)", "n", "bob") == "redeem(n, bob, bob)"
 }
+
+// A real protocol reaching the `inconclusive` path, kept as the motivation for the fixture that
+// now covers it. StakeDAO's RewardVault must be registered with its ProtocolController before a
+// deposit will go through, and the generated harness does not know to do that — so the spec below
+// is what a real one looks like once `imports`, `setup_extra` and `deploy` are filled in by hand.
+//
+//   Spec {
+//     archetype: "vault", root: "<stakedao>", path: "src/RewardVault.sol", contract: "RewardVault"
+//     imports:     ["import {RewardVault} from \"../src/RewardVault.sol\"", ...]
+//     setup_extra: ["ProtocolController controller = new ProtocolController(address(this));", ...]
+//     deploy:      "address(new RewardVault(bytes4(0x01020304), address(controller), ...))"
+//     bindings:    [deposit(uint256,address), redeem(uint256,address,address), balanceOf(address)]
+//   }

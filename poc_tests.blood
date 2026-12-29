@@ -1,17 +1,5 @@
 namespace breaker
 
-priv fn vault_spec(contract: str) -> Spec {
-    Spec {
-        archetype: "vault", chain: "evm", root: "fixtures/evm"
-        path: "src/$contract.sol", contract: contract.clone()
-        bindings: [
-            Binding { action: "deposit", call: "deposit(uint256)" }
-            Binding { action: "redeem", call: "redeem(uint256)" }
-            Binding { action: "shares", call: "shares(address)" }
-        ]
-    }
-}
-
 test "a spec round-trips through json so an agent can edit it as a file" {
     let s = scaffold("vault", "fixtures/evm", "Vault")
     let back = std.json.decode<Spec>(std.json.encode<Spec>(s))?
@@ -21,7 +9,7 @@ test "a spec round-trips through json so an agent can edit it as a file" {
 }
 
 test "the generated poc replays exactly the sequence the model found" {
-    let s = vault_spec("Vault")
+    let s = vault_fixture("Vault")
     let r = s.solve()
     assert r.verdict is Verdict.Violated
     let src = poc_solidity(s, r)
@@ -34,9 +22,9 @@ test "the generated poc replays exactly the sequence the model found" {
 }
 
 test "poc suites are named after their target so two can sit in one project" {
-    assert poc_suite(vault_spec("Vault")) == "Breaker_Vault"
-    assert poc_suite(vault_spec("VaultFixed")) == "Breaker_VaultFixed"
-    assert poc_suite(vault_spec("Vault")) != poc_suite(vault_spec("VaultFixed"))
+    assert poc_suite(vault_fixture("Vault")) == "Breaker_Vault"
+    assert poc_suite(vault_fixture("VaultFixed")) == "Breaker_VaultFixed"
+    assert poc_suite(vault_fixture("Vault")) != poc_suite(vault_fixture("VaultFixed"))
 }
 
 test "a signature binds by name at the call site" {
