@@ -122,7 +122,7 @@ semantics and the invariants; you say which real function plays each role.
 | `vault` | ERC-4626 share ledger — deposit, redeem, donate | `no_honest_loss`, `no_attacker_profit` |
 | `amm` | constant-product pool — swap | `k_monotonic`, `reserves_nonzero` |
 | `margin` | order book with a lagging mark — open, fill, mark, liquidate | `no_bad_debt`, `no_unbacked_position` |
-| `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation` |
+| `lending` | money market — post, borrow, repay, accrue, drop, tick, liquidate | `no_stuck_liquidation`, `debt_conservation`, `liquidation_pays_its_cost` |
 | `bonding` | launchpad curve — buy, sell, graduate | `collateral_covers_redeemable`, `graduate_once` |
 | `staking` | liquid staking token — stake, request, claim, report | `rate_only_moves_on_report`, `queue_fully_backed` |
 
@@ -201,6 +201,42 @@ both write the PoC and let `forge` decide.
 
 See `AGENTS.md` for the full protocol.
 
+## Game theory: who is paid to keep this working
+
+Every invariant above asks whether the protocol *can* be broken. That is only half of a protocol
+review, and the cheaper half. The other half asks whether anyone is paid to keep it working — and
+a protocol can fail that while every line of its code is correct.
+
+`lending` carries the first of these as `check_3`:
+
+```
+$ breaker check market.json          # bug_3 on: seizure pays no bonus
+  medium   unverified: the lending model breaks liquidation_pays_its_cost in 8 actions
+
+    8. collateral loses a tick of value   <- breaks liquidation_pays_its_cost
+         collateral worth      21
+         debt                  22
+         seizure opens above   18
+         liquidator takes home 0
+         underwater            1
+         liquidation allowed   1
+```
+
+Read the last three lines together. The position is underwater, **liquidation is permitted**, and
+the liquidator takes home nothing — and did at every state on the way down. There is no bug here
+for a detector to find: `liquidate()` is correct, callable, and permissioned exactly as intended.
+It simply will not be called. Slither cannot see this, and neither can a per-function prover,
+because nothing in any single function is wrong.
+
+Note what the invariant is *not*. "Every liquidatable position is profitable to liquidate" is too
+strong — it is false at the boundary of every real market. The property is a path property: **no
+position reaches insolvency without having passed through a state where clearing it paid**. The
+model carries the witness (`had_window`) in its state, so the search answers it directly: not "a
+liquidator declined" but "a liquidator was never offered the job".
+
+The incentive questions each archetype poses are listed by `breaker archetypes` as `check_3`.
+Where an archetype has no `check_3`, the game has not been modelled yet — not that there isn't one.
+
 ## The bound, stated honestly
 
 Model checking a bounded state space proves something about a box. BloodBreaker always prints
@@ -274,7 +310,7 @@ attic/           the interactive pkg/ui front end, parked (see attic/README.md)
 blood test
 ```
 
-51 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
+53 tests. The model checker is tested against its own archetypes (bug on → `VIOLATED`, patched →
 `PROVED`, bound narrowed → `BOUND HIT`), the adapters against the real fixtures, and the whole
 pipeline end to end: `forge` must confirm the attack on the vulnerable vault **and refute it on
 the patched one**.

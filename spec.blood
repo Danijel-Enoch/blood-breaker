@@ -23,6 +23,12 @@ pub struct SpecParams {
     pub mm_bps: u64 = 1_000
     pub cf_bps: u64 = 8_000
     pub rate: u64 = 1
+    pub lt_bps: u64 = 9_000
+    pub liq_bonus_bps: u64 = 2_000
+    pub act_cost: u64 = 0
+    pub min_debt: u64 = 18
+    pub price_start: u64 = 24
+    pub lend_band: u64 = 6
     pub collateral: u64 = 4
     pub price_band: u64 = 3
     pub dust: u64 = 1
@@ -36,7 +42,9 @@ pub fn SpecParams.to_params(sp: SpecParams) -> Params {
         attacker_funds: sp.attacker_funds, victim_funds: sp.victim_funds
         oracle_lag: sp.oracle_lag, leverage: sp.leverage, mm_bps: sp.mm_bps
         collateral: sp.collateral, price_band: sp.price_band, dust: sp.dust
-        cf_bps: sp.cf_bps, rate: sp.rate
+        cf_bps: sp.cf_bps, rate: sp.rate, lt_bps: sp.lt_bps
+        liq_bonus_bps: sp.liq_bonus_bps, act_cost: sp.act_cost, min_debt: sp.min_debt
+        price_start: sp.price_start, lend_band: sp.lend_band
         max_depth: sp.max_depth, max_states: sp.max_states
     }
 }
@@ -57,8 +65,12 @@ pub struct Spec {
     /// all"; switch one off to ask "does this mitigation actually close it".
     pub bug_1: bool = true
     pub bug_2: bool = true
+    /// The incentive weakness, where the archetype has one: the protocol works, but nobody is
+    /// paid enough to make it work.
+    pub bug_3: bool = true
     pub check_1: bool = true
     pub check_2: bool = true
+    pub check_3: bool = true
     pub params: SpecParams = SpecParams {}
     pub bindings: Vec<Binding> = []
     /// Extra import lines for the generated PoC, verbatim. Needed whenever the target's
@@ -77,6 +89,7 @@ pub fn Spec.checks(s: Spec) -> u8 {
     let bits = 0u8
     if s.check_1 { bits = bits | INV_A }
     if s.check_2 { bits = bits | INV_B }
+    if s.check_3 { bits = bits | INV_C }
     bits
 }
 
@@ -94,7 +107,7 @@ pub fn Spec.solve(s: Spec) -> Report {
     let checks = s.checks()
     if s.archetype == "amm" { return run_amm(p, s.bug_1, checks) }
     if s.archetype == "margin" { return run_clob(p, s.bug_1, checks) }
-    if s.archetype == "lending" { return run_lend(p, s.bug_1, s.bug_2, checks) }
+    if s.archetype == "lending" { return run_lend(p, s.bug_1, s.bug_2, s.bug_3, checks) }
     if s.archetype == "bonding" { return run_curve(p, s.bug_1, s.bug_2, checks) }
     if s.archetype == "staking" { return run_stake(p, s.bug_1, s.bug_2, checks) }
     run_vault(p, s.bug_1, s.bug_2, checks)
@@ -123,7 +136,10 @@ pub fn archetype_help() -> str {
     out.push("           bug_1  the solvency check reads a stale price while the market moves on\n")
     out.push("           bug_2  interest lands on the account's debt but not the market's total\n")
     out.push("           check_1 no_stuck_liquidation  nothing is ever underwater while liquidation refuses to run\n")
+    out.push("           bug_3  seizure pays no bonus, so clearing a position is nobody's job\n")
     out.push("           check_2 debt_conservation     total_debt equals the sum of per-account debts\n")
+    out.push("           check_3 liquidation_pays_its_cost  GAME: no position goes bad without someone\n")
+    out.push("                                             having been paid to stop it\n")
     out.push("           actions post, borrow, repay, accrue, drop, tick, liquidate\n\n")
     out.push("bonding  launchpad bonding curve — mint up the curve, burn back down it\n")
     out.push("           bug_1  a sell refunds from one step higher than the buy charged\n")

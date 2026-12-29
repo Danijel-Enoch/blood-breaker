@@ -47,6 +47,32 @@ pub struct Params {
     /// LENDING: interest added to the debt per accrual period, in buckets. One per period keeps
     /// the clock visible in the trace without exploding the space.
     pub rate: u64 = 1
+    /// LENDING: the liquidation threshold, which sits above the collateral factor. Borrowing
+    /// stops at `cf_bps`; seizure only opens at `lt_bps`, and the gap between them is the
+    /// headroom a liquidator's bonus has to come out of.
+    pub lt_bps: u64 = 9_000
+    /// GAME: what a liquidator is paid, as a fraction of the debt they repay.
+    pub liq_bonus_bps: u64 = 2_000
+    /// GAME: what it costs an actor to send a transaction, in buckets. A payoff at or below this
+    /// is a payoff nobody collects.
+    ///
+    /// Zero by default, which asks the question these buckets can actually express: does the
+    /// protocol pay the liquidator *anything* collectable? At one bucket per tick, interest and
+    /// price erode the seizure headroom at the same granularity, so a nonzero cost makes even a
+    /// correct market look broken — raise it only alongside a scale where a few percent of a
+    /// position is more than one bucket.
+    pub act_cost: u64 = 0
+    /// GAME: the smallest position the protocol will let exist. Without a floor, a bonus
+    /// proportional to the debt is worth less than the gas on a small enough position — which is
+    /// the known "no incentive to liquidate dust" finding.
+    pub min_debt: u64 = 18
+    /// LENDING: the collateral's starting price, and how far it may fall.
+    ///
+    /// Coarser than the other presets on purpose. A liquidator's window is only a few percent of
+    /// the position wide, so a price grid whose every tick is a tenth of the collateral's value
+    /// steps straight over the window and makes a correct market look broken.
+    pub price_start: u64 = 24
+    pub lend_band: u64 = 6
     /// CLOB: posted collateral, and how far the book may travel from its start.
     pub collateral: u64 = 4
     pub price_band: u64 = 3
@@ -65,8 +91,13 @@ pub const PRICE_START: u64 = 10
 
 /// Invariant selector bits. The UI toggles these, so a viewer can watch one invariant hold
 /// while another breaks on the same model.
+///
+/// `INV_C` is reserved for an archetype's *incentive* invariant. The first two ask whether the
+/// protocol can be broken; the third asks whether anyone is paid to keep it working, which is a
+/// different question with a different answer and is invisible to every static detector.
 pub const INV_A: u8 = 1
 pub const INV_B: u8 = 2
+pub const INV_C: u8 = 4
 
 pub fn has(bits: u8, bit: u8) -> bool { bits & bit != 0u8 }
 
@@ -153,6 +184,7 @@ pub fn Report.bound_note(r: Report, p: Params) -> str {
 /// Bug-toggle bits. Which bug each bit names depends on the archetype.
 pub const BUG_1: u8 = 1
 pub const BUG_2: u8 = 2
+pub const BUG_3: u8 = 4
 /// Every bug on, and every invariant checked.
-pub const BUGS_ON: u8 = 3
-pub const CHECKS_ALL: u8 = 3
+pub const BUGS_ON: u8 = 7
+pub const CHECKS_ALL: u8 = 7

@@ -166,10 +166,10 @@ pub fn run_clob(p: Params, stale_margin: bool, checks: u8) -> Report {
 
 // --- Lending ---------------------------------------------------------------------------
 
-pub fn run_lend(p: Params, stale_health: bool, split_accrual: bool, checks: u8) -> Report {
-    let m = Lend { p: p, stale_health: stale_health, split_accrual: split_accrual, checks: checks }
+pub fn run_lend(p: Params, stale_health: bool, split_accrual: bool, no_bonus: bool, checks: u8) -> Report {
+    let m = Lend { p: p, stale_health: stale_health, split_accrual: split_accrual, no_bonus: no_bonus, checks: checks }
     let sp = verify.spec<Lend, LendState, LendAct>(Lend {
-        p: p, stale_health: stale_health, split_accrual: split_accrual, checks: checks
+        p: p, stale_health: stale_health, split_accrual: split_accrual, no_bonus: no_bonus, checks: checks
     })
     let got = sp.try_explore(.{
         name: "lending", deadlock: false

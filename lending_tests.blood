@@ -1,9 +1,12 @@
 namespace breaker
 
 priv fn lend_proof(stale: bool, split: bool, checks: u8) -> verify.Proof<LendAct> {
-    let p = Params {}
+    lend_proof_at(Params {}, stale, split, false, checks)
+}
+
+priv fn lend_proof_at(p: Params, stale: bool, split: bool, no_bonus: bool, checks: u8) -> verify.Proof<LendAct> {
     verify.spec<Lend, LendState, LendAct>(Lend {
-        p: p, stale_health: stale, split_accrual: split, checks: checks
+        p: p, stale_health: stale, split_accrual: split, no_bonus: no_bonus, checks: checks
     })
         .try_explore(.{ name: "lending", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
         .verdict
@@ -27,3 +30,25 @@ test "each lending bug breaks only its own invariant" {
     lend_proof(true, false, LEND_CONSERVED).assert_proved()
     lend_proof(false, true, LEND_STUCK).assert_proved()
 }
+
+// --- the incentive layer ---------------------------------------------------------------
+//
+// Nothing below is a bug in anyone's code. The liquidation path is correct and callable in every
+// one of these configurations; the question is only whether a rational actor is paid to call it.
+
+test "a bonus paid out of the seizure headroom is worth more than the gas to collect it" {
+    lend_proof_at(Params {}, false, false, false, LEND_INCENTIVE).assert_proved()
+}
+
+test "seizure that pays nothing beyond the debt it clears is nobody's job" {
+    lend_proof_at(Params {}, false, false, true, LEND_INCENTIVE).assert_violated()
+}
+
+// The other half of this finding class — "no incentive to liquidate dust", where the bonus is a
+// fraction of the debt and so worth less than the gas on a small enough position — is *not*
+// driven here, and `min_debt` exists for a mitigation the model cannot yet exercise. Expressing
+// it needs `act_cost` above zero, and at one bucket per tick the seizure headroom is itself about
+// one bucket, so a nonzero cost condemns correct markets too. A position small enough for the
+// bonus to truncate to nothing can also never fall below its own debt at this price scale, so
+// there is no counterexample to find rather than one being missed. It needs a finer grid than a
+// depth-18 search can walk.

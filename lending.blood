@@ -20,6 +20,11 @@ pub struct LendState {
     pub lag_used: u64
     /// Accrual periods elapsed, capped so the clock cannot run forever.
     pub periods: u64
+    /// Whether this position has ever been in a state where clearing it paid a liquidator more
+    /// than the transaction cost. Carried in the state because the question is about the path:
+    /// a loss that nobody was ever paid to prevent is a different failure from one that somebody
+    /// declined to prevent.
+    pub had_window: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -53,6 +58,9 @@ pub struct Lend {
     pub p: Params
     pub stale_health: bool
     pub split_accrual: bool
+    /// The incentive weakness: seizure pays the liquidator nothing beyond the debt they clear,
+    /// so the protocol's one remedy depends on somebody acting for free.
+    pub no_bonus: bool
     pub checks: u8
 }
 
@@ -61,6 +69,14 @@ pub struct Lend {
 pub const LEND_STUCK: u8 = INV_A
 /// `debt_conservation`: the market's total equals the sum of its per-account debts.
 pub const LEND_CONSERVED: u8 = INV_B
+/// `liquidation_pays_its_cost`: whenever seizure is permitted on a position that is still worth
+/// more than it owes, acting on it pays the liquidator more than the transaction costs.
+///
+/// This is the game-theoretic invariant, and it is the one a static detector cannot see at all:
+/// nothing here is a bug in the code. The liquidation function is correct, callable and
+/// permissioned exactly as intended. It simply will not be called, because no rational actor is
+/// paid to call it, and the position then walks into insolvency unattended.
+pub const LEND_INCENTIVE: u8 = INV_C
 
 /// What the collateral is really worth, at the real price.
 pub fn lend_value(s: LendState) -> u64 { s.collateral * s.price }
@@ -68,15 +84,34 @@ pub fn lend_value(s: LendState) -> u64 { s.collateral * s.price }
 /// The price the solvency check decides on. The whole exploit is this one choice.
 pub fn lend_ref(m: Lend, s: LendState) -> u64 { if m.stale_health { s.oracle } else { s.price } }
 
-/// The most that may be owed against this collateral, as the solvency check sees it.
+/// The most that may be *borrowed* against this collateral, as the solvency check sees it.
 pub fn lend_limit(m: Lend, s: LendState) -> u64 {
     s.collateral * lend_ref(m, s) * m.p.cf_bps / 10_000u64
+}
+
+/// The point at which seizure opens, which sits above the borrow limit. The gap between the two
+/// is the headroom a liquidator's bonus has to be paid out of, and a protocol that leaves no gap
+/// has nothing to pay one with.
+pub fn lend_seizure_line(m: Lend, s: LendState) -> u64 {
+    s.collateral * lend_ref(m, s) * m.p.lt_bps / 10_000u64
 }
 
 /// Whether the solvency check would let a liquidator in.
 pub fn lend_liquidatable(m: Lend, s: LendState) -> bool {
     if s.debt == 0u64 { return false }
-    s.debt > lend_limit(m, s)
+    s.debt > lend_seizure_line(m, s)
+}
+
+/// What a liquidator takes home for clearing this position: the bonus on the debt they repay,
+/// capped by the collateral actually there to pay it with. An underwater position has nothing
+/// left over, which is why the invariant only asks about positions that are still solvent.
+pub fn lend_liq_payoff(m: Lend, s: LendState) -> u64 {
+    if !lend_liquidatable(m, s) { return 0u64 }
+    let value = lend_value(s)
+    if value <= s.debt { return 0u64 }
+    let headroom = value - s.debt
+    let bonus = if m.no_bonus { 0u64 } else { s.debt * m.p.liq_bonus_bps / 10_000u64 }
+    if bonus < headroom { bonus } else { headroom }
 }
 
 /// Whether the position is actually insolvent: the collateral no longer covers the debt at the
@@ -91,8 +126,8 @@ impl verify.Model<LendState, LendAct> for Lend {
     fn init(m: Lend, mut out: Vec<LendState>) {
         out.push(LendState {
             collateral: 0u64, debt: 0u64, total_debt: 0u64
-            price: PRICE_START, oracle: PRICE_START, lag_used: 0u64
-            periods: 0u64
+            price: m.p.price_start, oracle: m.p.price_start, lag_used: 0u64
+            periods: 0u64, had_window: false
         })
     }
 
@@ -100,70 +135,26 @@ impl verify.Model<LendState, LendAct> for Lend {
         if s.collateral == 0u64 {
             for n in 1u64..(m.p.collateral + 1u64) { out.push(LendAct.Post { amount: n }) }
         }
-        if s.collateral > 0u64 && s.debt == 0u64 { out.push(LendAct.BorrowMax) }
+        if s.collateral > 0u64 && s.debt == 0u64 && lend_limit(m, s) >= m.p.min_debt {
+            out.push(LendAct.BorrowMax)
+        }
         if s.debt > 0u64 {
             out.push(LendAct.Repay)
             if s.periods < m.p.oracle_lag { out.push(LendAct.Accrue) }
             out.push(LendAct.Liquidate)
         }
-        if s.price > PRICE_START - m.p.price_band { out.push(LendAct.Drop) }
+        if s.price > m.p.price_start - m.p.lend_band { out.push(LendAct.Drop) }
         if s.oracle != s.price { out.push(LendAct.Tick) }
     }
 
+    /// Wraps every transition so the window witness is recorded in one place rather than in
+    /// seven. A state is a window if clearing the position there would pay more than it costs.
     fn step(m: Lend, s: LendState, a: LendAct) -> Option<LendState> {
-        match a {
-            LendAct.Post { amount } => {
-                if s.collateral != 0u64 || amount == 0u64 || amount > m.p.collateral { return .None }
-                .Some(LendState { collateral: amount, ..s })
-            }
-            LendAct.BorrowMax => {
-                if s.collateral == 0u64 || s.debt != 0u64 { return .None }
-                let draw = lend_limit(m, s)
-                if draw == 0u64 { return .None }
-                .Some(LendState { debt: draw, total_debt: s.total_debt + draw, ..s })
-            }
-            LendAct.Repay => {
-                if s.debt == 0u64 { return .None }
-                // The mitigation: a repayment settles both sides of the ledger. With the bug on,
-                // accrual already put them out of step, and this cannot bring them back.
-                .Some(LendState {
-                    debt: 0u64
-                    total_debt: if s.total_debt >= s.debt { s.total_debt - s.debt } else { 0u64 }
-                    ..s
-                })
-            }
-            LendAct.Accrue => {
-                if s.debt == 0u64 || s.periods >= m.p.oracle_lag { return .None }
-                let interest = m.p.rate
-                // The bug: interest lands on the borrower's debt but never reaches the market's
-                // total, so `totalBorrows` and the sum of per-account borrows drift apart.
-                .Some(LendState {
-                    debt: s.debt + interest
-                    total_debt: if m.split_accrual { s.total_debt } else { s.total_debt + interest }
-                    periods: s.periods + 1u64
-                    ..s
-                })
-            }
-            LendAct.Drop => {
-                if s.price <= PRICE_START - m.p.price_band { return .None }
-                if s.lag_used >= m.p.oracle_lag { return .None }
-                .Some(LendState { price: s.price - 1u64, lag_used: s.lag_used + 1u64, ..s })
-            }
-            LendAct.Tick => {
-                if s.oracle == s.price { return .None }
-                .Some(LendState { oracle: s.price, lag_used: 0u64, ..s })
-            }
-            LendAct.Liquidate => {
-                // The gate: the solvency check, not the real price, decides who may be seized.
-                if !lend_liquidatable(m, s) { return .None }
-                let repaid = if s.debt < lend_value(s) { s.debt } else { lend_value(s) }
-                .Some(LendState {
-                    debt: s.debt - repaid
-                    total_debt: if s.total_debt >= repaid { s.total_debt - repaid } else { 0u64 }
-                    collateral: 0u64
-                    ..s
-                })
-            }
+        let .Some(next) = lend_move(m, s, a) else { return .None }
+        if next.had_window || lend_liq_payoff(m, next) > m.p.act_cost {
+            .Some(LendState { had_window: true, ..next })
+        } else {
+            .Some(next)
         }
     }
 
@@ -173,6 +164,13 @@ impl verify.Model<LendState, LendAct> for Lend {
             // remedy is unavailable. Every tick from here makes it worse.
             if lend_underwater(s) && !lend_liquidatable(m, s) {
                 broken.push(verify.FailureId.invariant("no_stuck_liquidation", .Custom("underwater_but_not_liquidatable")))
+            }
+        }
+        if has(m.checks, LEND_INCENTIVE) {
+            // The position went bad, and at no point on the way down was anyone paid enough to
+            // stop it. Not "a liquidator declined" — a liquidator was never offered the job.
+            if lend_underwater(s) && !s.had_window {
+                broken.push(verify.FailureId.invariant("liquidation_pays_its_cost", .Custom("nobody_was_ever_paid_to_liquidate")))
             }
         }
         if has(m.checks, LEND_CONSERVED) {
@@ -233,6 +231,8 @@ pub fn lend_facts(m: Lend, s: LendState) -> Vec<Fact> {
         fact("debt", s.debt)
         fact("market total_debt", s.total_debt)
         fact("borrow limit", lend_limit(m, s))
+        fact("seizure opens above", lend_seizure_line(m, s))
+        fact("liquidator takes home", lend_liq_payoff(m, s))
         fact("underwater", if lend_underwater(s) { 1u64 } else { 0u64 })
         fact("liquidation allowed", if lend_liquidatable(m, s) { 1u64 } else { 0u64 })
     ]
@@ -242,4 +242,65 @@ pub fn lend_facts(m: Lend, s: LendState) -> Vec<Fact> {
 /// retrieve. Positive means the market is carrying the difference.
 pub fn lend_profit(s: LendState) -> i64 {
     s.debt.to_i64() - lend_value(s).to_i64()
+}
+
+/// The transitions themselves. `Model.step` wraps these to record the window witness.
+priv fn lend_move(m: Lend, s: LendState, a: LendAct) -> Option<LendState> {
+    match a {
+            LendAct.Post { amount } => {
+                if s.collateral != 0u64 || amount == 0u64 || amount > m.p.collateral { return .None }
+                .Some(LendState { collateral: amount, ..s })
+            }
+            LendAct.BorrowMax => {
+                if s.collateral == 0u64 || s.debt != 0u64 { return .None }
+                let draw = lend_limit(m, s)
+                if draw == 0u64 { return .None }
+                // The floor: a market that lets a position exist below it cannot pay anyone
+                // enough to clear that position later.
+                if draw < m.p.min_debt { return .None }
+                .Some(LendState { debt: draw, total_debt: s.total_debt + draw, ..s })
+            }
+            LendAct.Repay => {
+                if s.debt == 0u64 { return .None }
+                // The mitigation: a repayment settles both sides of the ledger. With the bug on,
+                // accrual already put them out of step, and this cannot bring them back.
+                .Some(LendState {
+                    debt: 0u64
+                    total_debt: if s.total_debt >= s.debt { s.total_debt - s.debt } else { 0u64 }
+                    ..s
+                })
+            }
+            LendAct.Accrue => {
+                if s.debt == 0u64 || s.periods >= m.p.oracle_lag { return .None }
+                let interest = m.p.rate
+                // The bug: interest lands on the borrower's debt but never reaches the market's
+                // total, so `totalBorrows` and the sum of per-account borrows drift apart.
+                .Some(LendState {
+                    debt: s.debt + interest
+                    total_debt: if m.split_accrual { s.total_debt } else { s.total_debt + interest }
+                    periods: s.periods + 1u64
+                    ..s
+                })
+            }
+            LendAct.Drop => {
+                if s.price <= m.p.price_start - m.p.lend_band { return .None }
+                if s.lag_used >= m.p.oracle_lag { return .None }
+                .Some(LendState { price: s.price - 1u64, lag_used: s.lag_used + 1u64, ..s })
+            }
+            LendAct.Tick => {
+                if s.oracle == s.price { return .None }
+                .Some(LendState { oracle: s.price, lag_used: 0u64, ..s })
+            }
+            LendAct.Liquidate => {
+                // The gate: the solvency check, not the real price, decides who may be seized.
+                if !lend_liquidatable(m, s) { return .None }
+                let repaid = if s.debt < lend_value(s) { s.debt } else { lend_value(s) }
+                .Some(LendState {
+                    debt: s.debt - repaid
+                    total_debt: if s.total_debt >= repaid { s.total_debt - repaid } else { 0u64 }
+                    collateral: 0u64
+                    ..s
+                })
+            }
+    }
 }
