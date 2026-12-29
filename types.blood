@@ -70,6 +70,20 @@ pub struct Params {
     /// proportional to the debt is worth less than the gas on a small enough position — which is
     /// the known "no incentive to liquidate dust" finding.
     pub min_debt: u64 = 18
+    /// BRIDGE: the float the destination keeps on hand.
+    ///
+    /// Short of two full claims on purpose. A bridge that can always pay everybody has no
+    /// ordering question in it, and is not a bridge anybody has had to run during an outflow.
+    pub bridge_float: u64 = 3
+    /// ORACLE: how many rounds stale a price may be before a careful consumer refuses it, and
+    /// the largest move one publish may make.
+    ///
+    /// Both are deliberately below the drift the market can manage between publishes. A
+    /// heartbeat as long as the longest possible drift can never be exceeded, and a breaker as
+    /// wide as the largest possible jump can never trip — in which case the invariants hold for
+    /// arithmetic reasons rather than because the consumer is careful.
+    pub heartbeat: u64 = 1
+    pub deviation_cap: u64 = 1
     /// LENDING: the collateral's starting price, and how far it may fall.
     ///
     /// Coarser than the other presets on purpose. A liquidator's window is only a few percent of

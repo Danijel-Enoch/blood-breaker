@@ -1,0 +1,171 @@
+namespace breaker
+
+/// A price feed and the contract that trusts it.
+///
+/// `feed` is what the oracle reports; `truth` is what the asset is actually worth. The feed is
+/// allowed to trail the truth — every oracle does — and the only questions worth asking are how
+/// far, for how long, and who is allowed to act on the difference.
+@derive(Copy, Eq, Hash, Show)
+pub struct OracleState {
+    pub feed: u64
+    pub truth: u64
+    /// Rounds since the feed last matched the truth. The staleness the consumer may or may not
+    /// check.
+    pub age: u64
+    /// What the arbitrageur has taken out, valued at the truth.
+    pub taken: i64
+    /// Largest single move the feed has made in one update.
+    pub last_jump: u64
+    pub traded: bool
+    /// How stale the feed was *at the moment of the trade*. Asking how stale it is now would
+    /// condemn a trade that was fresh when it settled and has simply been followed by a quiet
+    /// market, which is every correct consumer.
+    pub traded_age: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum OracleAct {
+    /// The asset moves; the feed does not yet know.
+    Drift { down: bool }
+    /// The oracle publishes. Whatever the truth is now, that is what it publishes.
+    Publish
+    /// The consumer settles a trade at whatever price the feed is reporting.
+    Trade
+}
+
+/// Two switchable weaknesses, both of them the ordinary ones.
+///
+/// `no_staleness_check` is a consumer that reads a price without asking how old it is.
+/// `no_deviation_bound` is a feed with no circuit breaker, so one publish may move the reported
+/// price by any amount at all.
+pub struct Oracle {
+    pub p: Params
+    pub no_staleness_check: bool
+    pub no_deviation_bound: bool
+    pub checks: u8
+}
+
+/// `no_stale_settlement`: nothing settles against a price older than the heartbeat.
+pub const ORACLE_FRESH: u8 = INV_A
+/// `bounded_deviation`: one publish never moves the reported price more than the breaker allows.
+pub const ORACLE_BOUNDED: u8 = INV_B
+
+/// How stale the consumer is willing to be.
+pub fn oracle_heartbeat(m: Oracle) -> u64 { m.p.heartbeat }
+
+/// The circuit breaker, as an absolute move at this scale.
+pub fn oracle_breaker(m: Oracle) -> u64 { m.p.deviation_cap }
+
+/// What one trade at the feed price is worth to whoever makes it, measured against the truth.
+/// Buying at a feed below the truth is a gain of the difference, and the reverse is a loss.
+pub fn oracle_edge(s: OracleState) -> i64 {
+    s.truth.to_i64() - s.feed.to_i64()
+}
+
+impl verify.Model<OracleState, OracleAct> for Oracle {
+    fn init(m: Oracle, mut out: Vec<OracleState>) {
+        out.push(OracleState {
+            feed: PRICE_START, truth: PRICE_START, age: 0u64
+            taken: 0i64, last_jump: 0u64, traded: false, traded_age: 0u64
+        })
+    }
+
+    fn actions(m: Oracle, s: OracleState, mut out: Vec<OracleAct>) {
+        if s.age < m.p.price_band {
+            if s.truth > PRICE_START - m.p.price_band { out.push(OracleAct.Drift { down: true }) }
+            if s.truth < PRICE_START + m.p.price_band { out.push(OracleAct.Drift { down: false }) }
+        }
+        if s.feed != s.truth { out.push(OracleAct.Publish) }
+        // One trade. A consumer that can trade repeatedly turns any feed into a money pump and
+        // buries the question of whether this one was stale when it mattered.
+        if !s.traded { out.push(OracleAct.Trade) }
+    }
+
+    fn step(m: Oracle, s: OracleState, a: OracleAct) -> Option<OracleState> {
+        match a {
+            OracleAct.Drift { down } => {
+                if s.age >= m.p.price_band { return .None }
+                let next = if down { s.truth - 1u64 } else { s.truth + 1u64 }
+                if next < PRICE_START - m.p.price_band { return .None }
+                if next > PRICE_START + m.p.price_band { return .None }
+                .Some(OracleState { truth: next, age: s.age + 1u64, ..s })
+            }
+            OracleAct.Publish => {
+                if s.feed == s.truth { return .None }
+                let jump = if s.truth > s.feed { s.truth - s.feed } else { s.feed - s.truth }
+                // The mitigation: a move larger than the breaker is rejected rather than
+                // published. With the bug on, any move publishes.
+                if jump > oracle_breaker(m) && !m.no_deviation_bound { return .None }
+                .Some(OracleState { feed: s.truth, age: 0u64, last_jump: jump, ..s })
+            }
+            OracleAct.Trade => {
+                if s.traded { return .None }
+                // The mitigation: the consumer refuses a price older than the heartbeat. With the
+                // bug on it settles against whatever the feed last said, however long ago.
+                if s.age > oracle_heartbeat(m) && !m.no_staleness_check { return .None }
+                .Some(OracleState {
+                    taken: s.taken + oracle_edge(s), traded: true, traded_age: s.age, ..s
+                })
+            }
+        }
+    }
+
+    fn check(m: Oracle, s: OracleState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, ORACLE_FRESH) {
+            // Settled, and the feed it settled against was past its heartbeat. The size of the
+            // resulting edge is the loss, and it fell on whoever was on the other side.
+            if s.traded && s.traded_age > oracle_heartbeat(m) && s.taken != 0i64 {
+                broken.push(verify.FailureId.invariant("no_stale_settlement", .Custom("settled_on_a_stale_price")))
+            }
+        }
+        if has(m.checks, ORACLE_BOUNDED) {
+            if s.last_jump > oracle_breaker(m) {
+                broken.push(verify.FailureId.invariant("bounded_deviation", .Custom("feed_jumped_past_the_breaker")))
+            }
+        }
+    }
+}
+
+impl verify.Named<OracleAct> for Oracle {
+    fn action_name(m: Oracle, a: OracleAct) -> str {
+        match a {
+            OracleAct.Drift { down } => "drift"
+            OracleAct.Publish => "publish"
+            OracleAct.Trade => "trade"
+        }
+    }
+}
+
+pub fn oracle_act(a: OracleAct) -> ActDesc {
+    match a {
+        // The asset moving is not a transaction: nobody submits it and no sequencer can place
+        // it, so it is excluded from the ordering game by name.
+        OracleAct.Drift { down } => ActDesc {
+            kind: "drift", actor: ACTOR_WORLD, amount: 1u64, forward: !down
+            text: if down { "the asset falls a tick; the feed does not know" } else { "the asset rises a tick; the feed does not know" }
+        }
+        OracleAct.Publish => ActDesc {
+            kind: "publish", actor: "oracle", text: "the oracle publishes the current price"
+        }
+        // The consumer's counterparty is whoever is on the other side of a trade settled at a
+        // price that is not the price. Named for the party that profits from the gap.
+        OracleAct.Trade => ActDesc {
+            kind: "trade", actor: "attacker", text: "a trade settles at whatever the feed says"
+        }
+    }
+}
+
+pub fn oracle_facts(m: Oracle, s: OracleState) -> Vec<Fact> {
+    [
+        fact("feed says", s.feed)
+        fact("actually worth", s.truth)
+        fact_i("edge per trade", oracle_edge(s))
+        fact("rounds stale", s.age)
+        fact("stale when it traded", s.traded_age)
+        fact("heartbeat", oracle_heartbeat(m))
+        fact("largest publish jump", s.last_jump)
+        fact_i("taken from the gap", s.taken)
+    ]
+}
+
+pub fn oracle_profit(s: OracleState) -> i64 { s.taken }

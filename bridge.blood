@@ -1,0 +1,243 @@
+namespace breaker
+
+/// A vote-then-execute bridge: value is escrowed on the source chain, a validator set approves
+/// the message, and the destination pays out of a float it keeps on hand.
+///
+/// Two claimants, because the interesting questions here are both about there being more than one:
+/// whether one of them can be paid twice, and who gets paid when the float cannot cover both.
+@derive(Copy, Eq, Hash, Show)
+pub struct BridgeState {
+    /// Escrowed on the source chain.
+    pub locked: u64
+    /// The float the destination can actually pay out of.
+    pub liquidity: u64
+    pub paid_total: u64
+    pub owed_a: u64
+    pub owed_b: u64
+    pub got_a: u64
+    pub got_b: u64
+    pub ok_a: bool
+    pub ok_b: bool
+    /// Whether the message has been settled. Clearing an approval is not enough on its own: a
+    /// bridge that forgets a request was *paid* will happily approve it again.
+    pub done_a: bool
+    pub done_b: bool
+    /// A message nobody locked anything for. Anyone can submit one; quorum is the thing that is
+    /// supposed to tell the difference.
+    pub forged_a: bool
+    pub forged_b: bool
+    /// Whether the validator set has ever committed a root. Everything an uninitialised bridge
+    /// believes is the subject of `bug_2`.
+    pub root_set: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BridgeAct {
+    Lock { who: u8, amount: u64 }
+    /// Submit a message with nothing behind it. Harmless against a bridge that requires quorum,
+    /// and the whole of the Nomad loss against one whose default fails open.
+    Forge { who: u8, amount: u64 }
+    /// The validator set commits its first root. Nothing should validate before this.
+    SetRoot
+    /// Quorum approves one claimant's message.
+    Approve { who: u8 }
+    /// The destination pays an approved message out of its float.
+    Execute { who: u8 }
+}
+
+pub const CLAIM_A: u8 = 0
+pub const CLAIM_B: u8 = 1
+
+/// Two switchable weaknesses, both drawn from bridges that actually lost money.
+///
+/// `no_spend_decrement` is the Hyperlane shape — approved in one call, and the spendable amount
+/// never cleared by the call that spends it, which the corpus calls the single most dangerous
+/// shape in a vote-then-execute bridge. `default_root_opens` is Nomad: an uninitialised root that
+/// fails open, so every message validates before anybody has committed anything.
+pub struct Bridge {
+    pub p: Params
+    pub no_spend_decrement: bool
+    pub default_root_opens: bool
+    pub checks: u8
+}
+
+/// `backing_holds`: the destination never pays out more than the source is holding.
+pub const BRIDGE_BACKED: u8 = INV_A
+/// `one_payout_per_request`: a claimant never receives more than their message was for.
+pub const BRIDGE_ONCE: u8 = INV_B
+
+priv fn owed_of(s: BridgeState, who: u8) -> u64 { if who == CLAIM_A { s.owed_a } else { s.owed_b } }
+priv fn got_of(s: BridgeState, who: u8) -> u64 { if who == CLAIM_A { s.got_a } else { s.got_b } }
+priv fn ok_of(s: BridgeState, who: u8) -> bool { if who == CLAIM_A { s.ok_a } else { s.ok_b } }
+priv fn done_of(s: BridgeState, who: u8) -> bool { if who == CLAIM_A { s.done_a } else { s.done_b } }
+priv fn forged_of(s: BridgeState, who: u8) -> bool { if who == CLAIM_A { s.forged_a } else { s.forged_b } }
+
+/// Whether this message may be executed. The fail-open default is the whole of `bug_2`: with no
+/// root ever committed, an unapproved message passes.
+pub fn bridge_executable(m: Bridge, s: BridgeState, who: u8) -> bool {
+    if owed_of(s, who) == 0u64 { return false }
+    if done_of(s, who) { return false }
+    if ok_of(s, who) { return true }
+    // The fail-open default: with no root ever committed, quorum is not consulted — which is also
+    // the only way a forged message ever reaches a payout.
+    m.default_root_opens && !s.root_set
+}
+
+impl verify.Model<BridgeState, BridgeAct> for Bridge {
+    fn init(m: Bridge, mut out: Vec<BridgeState>) {
+        out.push(BridgeState {
+            locked: 0u64
+            liquidity: m.p.bridge_float
+            paid_total: 0u64
+            owed_a: 0u64, owed_b: 0u64, got_a: 0u64, got_b: 0u64
+            ok_a: false, ok_b: false, done_a: false, done_b: false
+            forged_a: false, forged_b: false, root_set: false
+        })
+    }
+
+    fn actions(m: Bridge, s: BridgeState, mut out: Vec<BridgeAct>) {
+        for n in 1u64..(m.p.trade_cap + 1u64) {
+            if s.owed_a == 0u64 && n <= m.p.attacker_funds {
+                out.push(BridgeAct.Lock { who: CLAIM_A, amount: n })
+                out.push(BridgeAct.Forge { who: CLAIM_A, amount: n })
+            }
+            if s.owed_b == 0u64 && n <= m.p.victim_funds { out.push(BridgeAct.Lock { who: CLAIM_B, amount: n }) }
+        }
+        if !s.root_set { out.push(BridgeAct.SetRoot) }
+        // Quorum will not sign for a message nothing was locked against. That is what quorum is.
+        if s.owed_a > 0u64 && !s.ok_a && !s.done_a && !s.forged_a { out.push(BridgeAct.Approve { who: CLAIM_A }) }
+        if s.owed_b > 0u64 && !s.ok_b && !s.done_b && !s.forged_b { out.push(BridgeAct.Approve { who: CLAIM_B }) }
+        if bridge_executable(m, s, CLAIM_A) { out.push(BridgeAct.Execute { who: CLAIM_A }) }
+        if bridge_executable(m, s, CLAIM_B) { out.push(BridgeAct.Execute { who: CLAIM_B }) }
+    }
+
+    fn step(m: Bridge, s: BridgeState, a: BridgeAct) -> Option<BridgeState> {
+        match a {
+            BridgeAct.Lock { who, amount } => {
+                if amount == 0u64 || owed_of(s, who) != 0u64 { return .None }
+                let next = BridgeState { locked: s.locked + amount, ..s }
+                if who == CLAIM_A {
+                    .Some(BridgeState { owed_a: amount, ..next })
+                } else {
+                    .Some(BridgeState { owed_b: amount, ..next })
+                }
+            }
+            BridgeAct.Forge { who, amount } => {
+                if amount == 0u64 || owed_of(s, who) != 0u64 { return .None }
+                // Nothing is locked: that is the point. The source chain is untouched.
+                if who == CLAIM_A {
+                    .Some(BridgeState { owed_a: amount, forged_a: true, ..s })
+                } else {
+                    .Some(BridgeState { owed_b: amount, forged_b: true, ..s })
+                }
+            }
+            BridgeAct.SetRoot => {
+                if s.root_set { return .None }
+                .Some(BridgeState { root_set: true, ..s })
+            }
+            BridgeAct.Approve { who } => {
+                if owed_of(s, who) == 0u64 || ok_of(s, who) { return .None }
+                if done_of(s, who) || forged_of(s, who) { return .None }
+                if who == CLAIM_A {
+                    .Some(BridgeState { ok_a: true, ..s })
+                } else {
+                    .Some(BridgeState { ok_b: true, ..s })
+                }
+            }
+            BridgeAct.Execute { who } => {
+                if !bridge_executable(m, s, who) { return .None }
+                let amount = owed_of(s, who)
+                // A float that cannot cover the claim does not pay half of it: the claimant waits.
+                // Which claimant waits is the ordering question this archetype exists to ask.
+                if amount > s.liquidity { return .None }
+                let next = BridgeState {
+                    liquidity: s.liquidity - amount, paid_total: s.paid_total + amount, ..s
+                }
+                // The mitigation: spending clears the approval. With the bug on it does not, and
+                // the same message stays executable for as long as the float lasts.
+                let cleared = !m.no_spend_decrement
+                if who == CLAIM_A {
+                    .Some(BridgeState {
+                        got_a: next.got_a + amount, ok_a: !cleared, done_a: cleared, ..next
+                    })
+                } else {
+                    .Some(BridgeState {
+                        got_b: next.got_b + amount, ok_b: !cleared, done_b: cleared, ..next
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(m: Bridge, s: BridgeState, mut broken: Vec<verify.FailureId>) {
+        if has(m.checks, BRIDGE_BACKED) {
+            if s.paid_total > s.locked {
+                broken.push(verify.FailureId.invariant("backing_holds", .Custom("paid_more_than_was_locked")))
+            }
+        }
+        if has(m.checks, BRIDGE_ONCE) {
+            if s.got_a > s.owed_a || s.got_b > s.owed_b {
+                broken.push(verify.FailureId.invariant("one_payout_per_request", .Custom("message_paid_twice")))
+            }
+        }
+    }
+}
+
+impl verify.Named<BridgeAct> for Bridge {
+    fn action_name(m: Bridge, a: BridgeAct) -> str {
+        match a {
+            BridgeAct.Lock { who, amount } => "lock"
+            BridgeAct.Forge { who, amount } => "forge"
+            BridgeAct.SetRoot => "set_root"
+            BridgeAct.Approve { who } => "approve"
+            BridgeAct.Execute { who } => "execute"
+        }
+    }
+}
+
+/// The two claimants are two actors, because the ordering question is about which of them the
+/// float reaches first.
+pub fn bridge_who(who: u8) -> str { if who == CLAIM_A { "alice" } else { "bob" } }
+
+pub fn bridge_act(a: BridgeAct) -> ActDesc {
+    match a {
+        BridgeAct.Lock { who, amount } => ActDesc {
+            kind: "lock", actor: bridge_who(who), amount: amount
+            text: "${bridge_who(who)} locks $amount on the source chain"
+        }
+        BridgeAct.Forge { who, amount } => ActDesc {
+            kind: "forge", actor: bridge_who(who), amount: amount
+            text: "${bridge_who(who)} submits a message for $amount that nothing backs"
+        }
+        BridgeAct.SetRoot => ActDesc {
+            kind: "set_root", actor: "validators", text: "the validator set commits its first root"
+        }
+        BridgeAct.Approve { who } => ActDesc {
+            kind: "approve", actor: "validators"
+            text: "quorum approves ${bridge_who(who)}'s message"
+        }
+        BridgeAct.Execute { who } => ActDesc {
+            kind: "execute", actor: bridge_who(who)
+            text: "${bridge_who(who)} executes their message against the float"
+        }
+    }
+}
+
+pub fn bridge_facts(m: Bridge, s: BridgeState) -> Vec<Fact> {
+    [
+        fact("locked on source", s.locked)
+        fact("float remaining", s.liquidity)
+        fact("paid out in total", s.paid_total)
+        fact("alice owed", s.owed_a)
+        fact("alice received", s.got_a)
+        fact("bob owed", s.owed_b)
+        fact("bob received", s.got_b)
+        fact("root committed", if s.root_set { 1u64 } else { 0u64 })
+        fact("message backed by a lock", if s.forged_a || s.forged_b { 0u64 } else { 1u64 })
+    ]
+}
+
+/// Unbacked payout: what the destination has handed out that the source is not holding.
+pub fn bridge_profit(s: BridgeState) -> i64 {
+    s.paid_total.to_i64() - s.locked.to_i64()
+}

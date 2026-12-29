@@ -1,0 +1,27 @@
+namespace breaker
+
+priv fn oracle_proof(no_stale: bool, no_bound: bool, checks: u8) -> verify.Proof<OracleAct> {
+    let p = Params {}
+    verify.spec<Oracle, OracleState, OracleAct>(Oracle {
+        p: p, no_staleness_check: no_stale, no_deviation_bound: no_bound, checks: checks
+    })
+        .try_explore(.{ name: "oracle", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "a consumer that checks the heartbeat never settles on a stale price" {
+    oracle_proof(false, false, ORACLE_FRESH | ORACLE_BOUNDED).assert_proved()
+}
+
+test "a consumer that never asks how old the price is settles against the gap" {
+    oracle_proof(true, false, ORACLE_FRESH).assert_violated()
+}
+
+test "a feed with no circuit breaker publishes a move of any size" {
+    oracle_proof(false, true, ORACLE_BOUNDED).assert_violated()
+}
+
+test "each oracle bug breaks only its own invariant" {
+    oracle_proof(true, false, ORACLE_BOUNDED).assert_proved()
+    oracle_proof(false, true, ORACLE_FRESH).assert_proved()
+}

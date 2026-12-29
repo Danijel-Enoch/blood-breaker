@@ -286,3 +286,86 @@ pub fn run_stake(p: Params, queue_moves_rate: bool, penalty_spares_queue: bool, 
     }
     Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
 }
+
+
+// --- Bridge ----------------------------------------------------------------
+
+pub fn run_bridge(p: Params, no_spend_decrement: bool, default_root_opens: bool, checks: u8) -> Report {
+    let m = Bridge { p: p, no_spend_decrement: no_spend_decrement, default_root_opens: default_root_opens, checks: checks }
+    let sp = verify.spec<Bridge, BridgeState, BridgeAct>(Bridge {
+        p: p, no_spend_decrement: no_spend_decrement, default_root_opens: default_root_opens, checks: checks
+    })
+    let got = sp.try_explore(.{
+        name: "bridge", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<BridgeState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: bridge_facts(m, s), broken: "", profit: bridge_profit(s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: bridge_act(acts[i])
+            facts: bridge_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: bridge_profit(s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}
+
+// --- Oracle ----------------------------------------------------------------
+
+pub fn run_oracle(p: Params, no_staleness_check: bool, no_deviation_bound: bool, checks: u8) -> Report {
+    let m = Oracle { p: p, no_staleness_check: no_staleness_check, no_deviation_bound: no_deviation_bound, checks: checks }
+    let sp = verify.spec<Oracle, OracleState, OracleAct>(Oracle {
+        p: p, no_staleness_check: no_staleness_check, no_deviation_bound: no_deviation_bound, checks: checks
+    })
+    let got = sp.try_explore(.{
+        name: "oracle", deadlock: false
+        max_depth: .Some(p.max_depth), max_states: .Some(p.max_states)
+    })
+    let verdict = verdict_of(got.verdict)
+    let detail = detail_of(got.verdict)
+    let counts = counts_of(got.verdict, got.space.states_len(), got.space.generated_edges())
+    let acts = trace_of(move got.verdict)
+
+    let steps: Vec<ReplayStep> = []
+    let roots: Vec<OracleState> = []
+    verify.Model.init(m, mut roots)
+    let s = roots[0u64]
+    // No counterexample, no timeline: a bare initial state would read as a one-step trace.
+    if acts.len() > 0u64 {
+        steps.push(ReplayStep {
+            act: ActDesc { kind: "init", actor: "", text: "initial state" }, facts: oracle_facts(m, s), broken: "", profit: oracle_profit(s)
+        })
+    }
+    for i in 0u64..acts.len() {
+        let .Some(next) = verify.Model.step(m, s, acts[i]) else { break }
+        s = next
+        let bad: Vec<verify.FailureId> = []
+        verify.Model.check(m, s, mut bad)
+        steps.push(ReplayStep {
+            act: oracle_act(acts[i])
+            facts: oracle_facts(m, s)
+            broken: if bad.len() > 0u64 { bad[0u64].op.clone() } else { "" }
+            profit: oracle_profit(s)
+        })
+    }
+    Report { verdict: verdict, detail: detail, states: counts.0, edges: counts.1, depth: counts.2, steps: move steps }
+}

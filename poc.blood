@@ -171,6 +171,12 @@ priv fn venue_of(s: Spec) -> str {
     if s.archetype == "staking" {
         return "a validator report the test can drive, both as a reward and as a slashing"
     }
+    if s.archetype == "bridge" {
+        return "a validator set the test can make sign, and a second chain for it to sign about"
+    }
+    if s.archetype == "oracle" {
+        return "a price feed the test can move and stall independently of the contract reading it"
+    }
     "a live order book and a mark oracle"
 }
 

@@ -1,0 +1,35 @@
+namespace breaker
+
+priv fn bridge_proof(no_dec: bool, open_root: bool, checks: u8) -> verify.Proof<BridgeAct> {
+    let p = Params {}
+    verify.spec<Bridge, BridgeState, BridgeAct>(Bridge {
+        p: p, no_spend_decrement: no_dec, default_root_opens: open_root, checks: checks
+    })
+        .try_explore(.{ name: "bridge", max_depth: .Some(p.max_depth), max_states: .Some(p.max_states) })
+        .verdict
+}
+
+test "a bridge that clears an approval when it spends it stays backed" {
+    bridge_proof(false, false, BRIDGE_BACKED | BRIDGE_ONCE).assert_proved()
+}
+
+// The Hyperlane shape: approved in one call, and the call that spends it never clears the
+// approval. The corpus calls this the single most dangerous shape in a vote-then-execute bridge.
+test "an approval the spending call never clears pays the same message twice" {
+    bridge_proof(true, false, BRIDGE_ONCE).assert_violated()
+}
+
+test "and the second payout is not backed by anything on the source chain" {
+    bridge_proof(true, false, BRIDGE_BACKED).assert_violated()
+}
+
+// Nomad: every uninitialised value should fail closed.
+test "a root that has never been committed must not validate messages" {
+    bridge_proof(false, true, BRIDGE_BACKED | BRIDGE_ONCE).assert_violated()
+}
+
+test "a committed root closes the fail-open default" {
+    // With the root bug on, the violation has to come from executing *before* the root is set.
+    // Once it is set the same model is clean, which is what makes it a default rather than a hole.
+    bridge_proof(false, true, BRIDGE_ONCE).assert_proved()
+}

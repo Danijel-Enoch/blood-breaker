@@ -10,6 +10,11 @@ namespace breaker
 // imposes on its users whether or not a single line of it is wrong. No static detector can see
 // this, and neither can a safety invariant: both orderings are perfectly legal states.
 
+/// The actor name reserved for state changes nobody submits as a transaction — the asset price
+/// moving, a block arriving. A sequencer can order transactions; it cannot order the world, so a
+/// pair involving one of these is not a race anybody can sell and the ordering scan skips it.
+pub const ACTOR_WORLD: str = "world"
+
 /// What the ordering scan needs from an archetype on top of `verify.Model`: who an action belongs
 /// to, what that party is trying to maximise, and how to tabulate a state.
 ///
@@ -123,6 +128,7 @@ pub fn order_scan<M: verify.Model<S, A> + Game<S, A>, S: std.Copy + std.Eq + std
                 // Only a pair of *different* parties is a race. One actor's own two options are
                 // a choice they make, not an ordering anyone can sell them.
                 if da.actor == db.actor { continue }
+                if da.actor == ACTOR_WORLD || db.actor == ACTOR_WORLD { continue }
                 let .Some(ab1) = verify.Model.step(m, s, acts[a]) else { continue }
                 let .Some(ba1) = verify.Model.step(m, s, acts[b]) else { continue }
                 // Each ordering runs as far as it can. If going second means not going at all,
@@ -249,6 +255,56 @@ impl Game<ClobState, ClobAct> for Clob {
         if actor == "trader" { return clob_equity(m, s, s.book) }
         0i64 - s.bad_debt.to_i64()
     }
+}
+
+impl Game<BridgeState, BridgeAct> for Bridge {
+    fn desc_of(m: Bridge, a: BridgeAct) -> ActDesc { bridge_act(a) }
+    fn facts_of(m: Bridge, s: BridgeState) -> Vec<Fact> { bridge_facts(m, s) }
+    /// An execution settles itself; there is no follow-up for the bridge to run.
+    fn settle_of(m: Bridge, s: BridgeState) -> BridgeState { s.clone() }
+    fn payoff_of(m: Bridge, s: BridgeState, actor: str) -> i64 {
+        // Each claimant is measured in what actually reached them. When the float cannot cover
+        // both, that is the entire question: the one who executes first is made whole and the
+        // other is holding a valid message against an empty account.
+        if actor == "alice" { return s.got_a.to_i64() }
+        if actor == "bob" { return s.got_b.to_i64() }
+        // The validator set is acting for the bridge, and is paid in unbacked payouts avoided.
+        0i64 - bridge_profit(s)
+    }
+}
+
+impl Game<OracleState, OracleAct> for Oracle {
+    fn desc_of(m: Oracle, a: OracleAct) -> ActDesc { oracle_act(a) }
+    fn facts_of(m: Oracle, s: OracleState) -> Vec<Fact> { oracle_facts(m, s) }
+    /// Nothing to settle: a trade against the feed is final the moment it lands.
+    fn settle_of(m: Oracle, s: OracleState) -> OracleState { s.clone() }
+    fn payoff_of(m: Oracle, s: OracleState, actor: str) -> i64 {
+        // Whoever trades against the gap takes it; the oracle and the market are measured in the
+        // gap they did not let anybody take.
+        if actor == "attacker" { return s.taken }
+        0i64 - s.taken
+    }
+}
+
+pub const BRIDGE_ORDER: str = "float_goes_to_whoever_is_first"
+pub const ORACLE_ORDER: str = "order_against_the_update"
+
+/// The bridge's ordering game is a bank run in miniature: two valid claims, one float.
+pub fn run_bridge_order(p: Params, no_spend_decrement: bool, default_root_opens: bool) -> Report {
+    let m = Bridge {
+        p: p, no_spend_decrement: no_spend_decrement, default_root_opens: default_root_opens
+        checks: 0u8
+    }
+    order_report(order_scan<Bridge, BridgeState, BridgeAct>(m, 20_000u64, 8u64), BRIDGE_ORDER)
+}
+
+/// The oracle's is the canonical latency arbitrage: trade before the update, or after it.
+pub fn run_oracle_order(p: Params, no_staleness_check: bool, no_deviation_bound: bool) -> Report {
+    let m = Oracle {
+        p: p, no_staleness_check: no_staleness_check, no_deviation_bound: no_deviation_bound
+        checks: 0u8
+    }
+    order_report(order_scan<Oracle, OracleState, OracleAct>(m, 20_000u64, 8u64), ORACLE_ORDER)
 }
 
 pub const AMM_ORDER: str = "order_advantage"

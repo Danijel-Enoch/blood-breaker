@@ -1,0 +1,48 @@
+namespace breaker
+
+// A bridge's ordering game is a bank run in miniature, and it needs no bug at all: two valid
+// claims and one float that cannot cover both. Whoever executes first is made whole.
+
+test "when the float cannot cover both claims, going first is what decides who is paid" {
+    let e = order_scan<Bridge, BridgeState, BridgeAct>(
+        Bridge { p: Params { bridge_float: 3, trade_cap: 3 }, no_spend_decrement: false, default_root_opens: false, checks: 0u8 }
+        20_000u64, 8u64
+    )
+    assert e.found
+    assert e.gain > 0i64
+    // Two claimants, not a claimant against the validators: this is a race between users.
+    assert e.first.actor == "alice" || e.first.actor == "bob"
+    assert e.second.actor == "alice" || e.second.actor == "bob"
+    assert e.first.actor != e.second.actor
+}
+
+test "a float that covers everybody has no race in it" {
+    // Big enough for both claims at once. The scan must come back empty rather than reporting the
+    // archetype: a bridge that can pay everyone has no ordering to sell.
+    let e = order_scan<Bridge, BridgeState, BridgeAct>(
+        Bridge { p: Params { bridge_float: 20, trade_cap: 3 }, no_spend_decrement: false, default_root_opens: false, checks: 0u8 }
+        20_000u64, 8u64
+    )
+    assert !e.found
+}
+
+// The oracle's game is the canonical latency arbitrage: the same trade is worth different amounts
+// either side of the publish, so somebody pays to be on the right side of it.
+test "trading before the publish is worth more than trading after it" {
+    let e = order_scan<Oracle, OracleState, OracleAct>(
+        Oracle { p: Params {}, no_staleness_check: true, no_deviation_bound: false, checks: 0u8 }
+        20_000u64, 8u64
+    )
+    assert e.found
+    assert e.gain > 0i64
+}
+
+test "a consumer that refuses a stale price has no latency to sell" {
+    // With the heartbeat enforced, the trade that would have taken the gap simply reverts, so
+    // there is nothing for a sequencer to auction.
+    let e = order_scan<Oracle, OracleState, OracleAct>(
+        Oracle { p: Params { heartbeat: 0 }, no_staleness_check: false, no_deviation_bound: false, checks: 0u8 }
+        20_000u64, 8u64
+    )
+    assert !e.found
+}

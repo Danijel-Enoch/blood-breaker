@@ -27,6 +27,9 @@ pub struct SpecParams {
     pub liq_bonus_bps: u64 = 2_000
     pub act_cost: u64 = 0
     pub min_debt: u64 = 18
+    pub bridge_float: u64 = 3
+    pub heartbeat: u64 = 1
+    pub deviation_cap: u64 = 1
     pub price_start: u64 = 24
     pub lend_band: u64 = 6
     pub collateral: u64 = 4
@@ -45,6 +48,8 @@ pub fn SpecParams.to_params(sp: SpecParams) -> Params {
         cf_bps: sp.cf_bps, rate: sp.rate, lt_bps: sp.lt_bps
         liq_bonus_bps: sp.liq_bonus_bps, act_cost: sp.act_cost, min_debt: sp.min_debt
         price_start: sp.price_start, lend_band: sp.lend_band
+        heartbeat: sp.heartbeat, deviation_cap: sp.deviation_cap
+        bridge_float: sp.bridge_float
         max_depth: sp.max_depth, max_states: sp.max_states
     }
 }
@@ -113,6 +118,8 @@ pub fn Spec.solve(s: Spec) -> Report {
     if s.archetype == "lending" { return run_lend(p, s.bug_1, s.bug_2, s.bug_3, checks) }
     if s.archetype == "bonding" { return run_curve(p, s.bug_1, s.bug_2, checks) }
     if s.archetype == "staking" { return run_stake(p, s.bug_1, s.bug_2, checks) }
+    if s.archetype == "bridge" { return run_bridge(p, s.bug_1, s.bug_2, checks) }
+    if s.archetype == "oracle" { return run_oracle(p, s.bug_1, s.bug_2, checks) }
     run_vault(p, s.bug_1, s.bug_2, checks)
 }
 
@@ -161,7 +168,23 @@ pub fn archetype_help() -> str {
     out.push("           bug_2  a slashing spares the queue, so live holders absorb the whole loss\n")
     out.push("           check_1 rate_only_moves_on_report  the holder's claim moves only on a reward or penalty\n")
     out.push("           check_2 queue_fully_backed         the queue is owed no more than is set aside for it\n")
-    out.push("           actions stake, request, claim, report\n")
+    out.push("           actions stake, request, claim, report\n\n")
+    out.push("bridge   vote-then-execute bridge — lock on one chain, quorum, pay from a float\n")
+    out.push("           bug_1  the call that spends an approval never clears it (Hyperlane)\n")
+    out.push("           bug_2  an uninitialised root fails open, so quorum is not consulted (Nomad)\n")
+    out.push("           check_1 backing_holds         the destination never pays out more than is locked\n")
+    out.push("           check_2 one_payout_per_request  a message reaches a payout at most once\n")
+    out.push("           check_3 float_goes_to_whoever_is_first  GAME: when the float cannot cover\n")
+    out.push("                                         both claims, ordering decides who is paid\n")
+    out.push("           actions lock, forge, set_root, approve, execute\n\n")
+    out.push("oracle   a price feed and the contract that trusts it\n")
+    out.push("           bug_1  the consumer never asks how old the price is\n")
+    out.push("           bug_2  the feed has no circuit breaker on a single move\n")
+    out.push("           check_1 no_stale_settlement   nothing settles against a price past its heartbeat\n")
+    out.push("           check_2 bounded_deviation     one publish never moves the feed past the breaker\n")
+    out.push("           check_3 order_against_the_update  GAME: what trading on the right side of\n")
+    out.push("                                         the publish is worth\n")
+    out.push("           actions drift, publish, trade\n")
     move out
 }
 
@@ -174,6 +197,21 @@ pub fn scaffold(archetype: str, root: str, contract: str) -> Spec {
             Binding { action: "swap_forward", call: "" }
             Binding { action: "swap_back", call: "" }
             Binding { action: "reserves", call: "" }
+        ]
+    } else if archetype == "bridge" {
+        s.bindings = [
+            Binding { action: "lock", call: "" }
+            Binding { action: "approve", call: "" }
+            Binding { action: "execute", call: "" }
+            Binding { action: "owed", call: "" }
+            Binding { action: "float", call: "" }
+        ]
+    } else if archetype == "oracle" {
+        s.bindings = [
+            Binding { action: "publish", call: "" }
+            Binding { action: "trade", call: "" }
+            Binding { action: "price", call: "" }
+            Binding { action: "updated_at", call: "" }
         ]
     } else if archetype == "staking" {
         s.bindings = [
@@ -229,6 +267,8 @@ pub fn Spec.order_game(s: Spec) -> Option<Report> {
     let p = s.params.to_params()
     if s.archetype == "amm" { return .Some(run_amm_order(p, s.bug_1)) }
     if s.archetype == "margin" { return .Some(run_clob_order(p, s.bug_1)) }
+    if s.archetype == "bridge" { return .Some(run_bridge_order(p, s.bug_1, s.bug_2)) }
+    if s.archetype == "oracle" { return .Some(run_oracle_order(p, s.bug_1, s.bug_2)) }
     .None
 }
 
@@ -258,7 +298,10 @@ pub fn Spec.order_finding(s: Spec, r: Report) -> Finding {
     let f = s.finding(r)
     f.id = "breaker/${s.archetype}.${r.detail}"
     if r.verdict is Verdict.Violated {
-        f.title = "unverified: being sequenced first is worth ${r.steps[1u64].profit} here"
+        // Second from last: the ordering comparison, not whatever prefix got the model to the
+        // state it found the pair in. Reading `steps[1]` was right only while no archetype had a
+        // prefix, which stopped being true the moment one did.
+        f.title = "unverified: being sequenced first is worth ${r.steps[r.steps.len() - 2u64].profit} here"
     } else {
         f.title = "no party gains by being sequenced first, within the searched bound"
     }
